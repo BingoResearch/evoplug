@@ -1,6 +1,6 @@
 # evoplug
 
-evoplug 让 coding agent（编码代理）从用户的纠正里学会做事的方法。它以插件形式挂在宿主上，用户照常在宿主里对话。会话中的用户要求、纠正和工具结果都会被记录。会话结束后，evoplug 在后台复盘，把反复出现的纠正整理成 skill（可复用行为规则）。下一次会话开始时，宿主用自己的界面询问是否采用；采用后，之后的会话会加载这个 skill。
+evoplug 让 coding agent 从用户的纠正里学会做事的方法。它以插件形式挂在宿主上，用户照常在宿主里对话。会话中的用户要求、纠正和工具结果都会被记录。会话结束后，evoplug 在后台复盘，把反复出现的纠正整理成 skill。下一次会话开始时，宿主用自己的界面询问是否采用；采用后，之后的会话会加载这个 skill。
 
 支持七个宿主：Pi、oh-my-pi、Step Code、OpenCode、OpenHands SDK、Claude Code、Codex。当前版本 `0.1.0-alpha.2`，属于 preview。许可证为 Apache-2.0。
 
@@ -49,11 +49,11 @@ flowchart LR
     K -->|受管写入| SK[宿主 skill 目录]
 ```
 
-**宿主内运行时**随 adapter（宿主适配层）分发，由宿主进程加载。它采集原生事件，在 hook（生命周期事件钩子）边界投递确认框，通过本机 UDS 与内核通信。事件归一化、ID 分配和所有写入都在内核里完成。运行时加载时发现内核没有运行，会 detached（与宿主主流程分离）拉起，宿主最多等待约 2 s；拉起失败不影响宿主，下一个 hook 再试。
+**宿主内运行时**随 adapter 分发，由宿主进程加载。它采集原生事件，在 hook 边界投递确认框，通过本机 UDS 与内核通信。事件归一化、ID 分配和所有写入都在内核里完成。运行时加载时发现内核没有运行，会以 detached 方式拉起，宿主最多等待约 2 s；拉起失败不影响宿主，下一个 hook 再试。
 
 **内核**是唯一写数据库的进程，负责输入记录、Jev 分类、事实与信号、复盘队列、候选生命周期、授权和受管写入。数据存放在 SQLite 中，所有写入先写 journal 再投影到数据库。进程崩溃后，内核按 journal 重放到可信前缀；某一帧投影失败时停止后续写入，等下次启动再恢复。内核没有连接、没有未过期租约、没有排队 job、没有待处理 outbox 和 pending call、没有 recovery 时，空闲 30 分钟退出。
 
-**adapter** 描述每个宿主的差异，包括事件格式、确认通道、skill 目录、生成命令、宿主会读取的 key 环境变量和兼容版本区间。`attach`（接入宿主并安装运行时产物）时，内核把运行时产物的实现哈希和 adapter 源码比对；宿主版本不在兼容区间时，能力保持 unknown。生成子进程的环境由宿主环境快照加上 adapter 声明的 key 白名单组成，不需要为生成单独配置凭据。
+**adapter** 描述每个宿主的差异，包括事件格式、确认通道、skill 目录、生成命令、宿主会读取的 key 环境变量和兼容版本区间。`attach` 时，内核把运行时产物的实现哈希和 adapter 源码比对；宿主版本不在兼容区间时，能力保持 unknown。生成子进程的环境由宿主环境快照加上 adapter 声明的 key 白名单组成，不需要为生成单独配置凭据。
 
 新 home 默认开启八个内部能力：`runtime_probe`、`dispatch_short_circuit`、`evidence_supplement`、`delivery_ttl`、`feedback_ledger`、`experience_retrieval`、`rollback_resolution`、`cli_generation`。面向用户的四个开关默认关闭，见「功能开关」；闭集另有 `fresh_home_admission`、`prompt_reminder` 两个内部默认关闭字段。
 
