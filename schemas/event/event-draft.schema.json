@@ -173,7 +173,13 @@
         "kind": { "const": "tool.call" },
         "tool_call_id": { "type": "string", "minLength": 1, "maxLength": 512 },
         "tool_name": { "type": "string", "minLength": 1, "maxLength": 256 },
-        "arguments_json": { "$ref": "#/$defs/JsonValue" }
+        "arguments_json": { "$ref": "#/$defs/JsonValue" },
+        "cwd": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "string", "minLength": 1, "maxLength": 4096 }
+          ]
+        }
       }
     },
     "ToolResultPayload": {
@@ -185,7 +191,13 @@
         "kind": { "const": "tool.result" },
         "tool_call_id": { "type": "string", "minLength": 1, "maxLength": 512 },
         "status": { "enum": ["ok", "error", "unknown"] },
-        "content": { "$ref": "#/$defs/ContentUpload" }
+        "content": { "$ref": "#/$defs/ContentUpload" },
+        "exit_code": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "integer", "minimum": 0, "maximum": 9007199254740991 }
+          ]
+        }
       }
     },
     "HostBoundaryPayload": {

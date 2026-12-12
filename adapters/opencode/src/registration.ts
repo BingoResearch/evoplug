@@ -1,10 +1,11 @@
 /**
  * Packaged `evolve attach` registration artifact (DD-FND-101, DD-FND-102).
  *
- * OpenCode 2.1.4 discovers `.js` modules in `$XDG_CONFIG_HOME/opencode/plugin`
- * and `.opencode/plugin`. Attach injects the single-file release artifact
- * `evoplug.js` there and keeps `manifest.json`/`config.json` in
- * `evoplug.runtime/` (DD-HOST-200.1, DD-HOST-204).
+ * OpenCode 2.1.4 discovers `.js` modules in
+ * `$OPENCODE_CONFIG_DIR/plugin` and project-local `.opencode/plugin`. Attach injects
+ * the single-file release artifact `evoplug.js` there and keeps
+ * `manifest.json`/`config.json` in `evoplug.runtime/` (DD-HOST-200.1,
+ * DD-HOST-204).
  */
 
 import type { HostRegistrationArtifact } from "@evoplug/core/host";
@@ -21,7 +22,7 @@ export const OPENCODE_REGISTRATION_ARTIFACT: HostRegistrationArtifact = Object.f
   targets: Object.freeze([
     Object.freeze({
       target_id: "opencode.plugin.user.directory",
-      path_template: "$XDG_CONFIG_HOME/opencode/plugin",
+      path_template: "$OPENCODE_CONFIG_DIR/plugin",
       write_mode: "artifact_dir",
       requires_trust: false,
       trust_state: "ready"

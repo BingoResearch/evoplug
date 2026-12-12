@@ -29,7 +29,8 @@ export type FeatureFlag =
   | "config_autotune"
   | "active_replay"
   | "semantic_judge"
-  | "managed_blocks";
+  | "managed_blocks"
+  | "prompt_reminder";
 
 /**
  * Pre-W11 labels kept only for compatibility with old homes. They never gate
@@ -73,9 +74,39 @@ export const FEATURE_FLAGS: readonly FeatureFlag[] = Object.freeze([
   "semantic_judge",
   // Appendix Q.1: the first release generates and adopts skills only.
   // Memory and instructions stay behind this flag (default off).
-  "managed_blocks"
+  "managed_blocks",
+  // Opt-in model-context reminder delivery. Internal and default off for this
+  // release: it is not part of the public switch surface, and no delivery is
+  // injected unless a home explicitly enables the flag.
+  "prompt_reminder"
 ]);
 export type ResolvedFeatures = Readonly<Record<FeatureFlag, boolean>>;
+
+/**
+ * Product defaults for a home that carries no `config.features` field.
+ *
+ * The eight internal capabilities are on for new and pre-existing homes;
+ * the four user-facing optional features stay off. An explicit `features: []`
+ * is still a deliberate "all off", so this list is only the *absence* default.
+ */
+export const PRODUCT_DEFAULT_FEATURE_FLAGS: readonly FeatureFlag[] = Object.freeze([
+  "runtime_probe",
+  "dispatch_short_circuit",
+  "evidence_supplement",
+  "delivery_ttl",
+  "feedback_ledger",
+  "experience_retrieval",
+  "rollback_resolution",
+  "cli_generation"
+]);
+
+/** Four switches documented to users; all default off. */
+export const OPTIONAL_FEATURE_FLAGS: readonly FeatureFlag[] = Object.freeze([
+  "managed_blocks",
+  "semantic_judge",
+  "config_autotune",
+  "active_replay"
+]);
 
 /** Mode of the deterministic dispatch short-circuit (W3). */
 export type DispatchMode = "off" | "shadow" | "enforce";
@@ -124,6 +155,19 @@ export function resolveFeatures(
     resolved[flag] = enabled.has(flag);
   }
   return Object.freeze(resolved);
+}
+
+/**
+ * Resolves the persisted list with the product-default rule.
+ *
+ * `undefined` means the field is absent (new home or an old home that never
+ * wrote it) and selects `PRODUCT_DEFAULT_FEATURE_FLAGS`. An explicit `[]` is
+ * not absence: it keeps every flag off.
+ */
+export function resolveConfiguredFeatures(
+  flags: readonly ConfiguredFeatureFlag[] | undefined
+): ResolvedFeatures {
+  return resolveFeatures(flags === undefined ? PRODUCT_DEFAULT_FEATURE_FLAGS : flags);
 }
 
 /**

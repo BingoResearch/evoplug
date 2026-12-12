@@ -837,8 +837,8 @@ export type NormalizedHostEventPayload =
   | { kind: "input.received"; text_ref: SourceRef; directive_strength: "explicit" | "ambiguous"; parent_native_id?: string }
   | { kind: "input.retry"; retry_of_native_event_id: string; reason_code: "host_retry" | "transport_retry" }
   | { kind: "agent.message"; text_ref: SourceRef; phase: "assistant" | "tool_preface" | "final" }
-  | { kind: "tool.call"; tool_call_id: string; parent_tool_call_id?: string; tool_name: string; arguments_ref: SourceRef }
-  | { kind: "tool.result"; tool_call_id: string; status: "ok" | "error" | "unknown"; text_ref: SourceRef }
+  | { kind: "tool.call"; tool_call_id: string; parent_tool_call_id?: string; tool_name: string; arguments_ref: SourceRef; cwd?: string | null }
+  | { kind: "tool.result"; tool_call_id: string; status: "ok" | "error" | "unknown"; text_ref: SourceRef; exit_code?: number | null }
   | {
       kind: "host.boundary";
       boundary: "stop" | "agent_end" | "session_end" | "error";
@@ -1404,6 +1404,8 @@ export interface PendingInspectResult {
 
 export interface HostDeliveryRequest {
   delivery_id: string;
+  /** Optional host-UI notice shown alongside an injected reminder. */
+  notify_user?: string;
   trigger_event_id?: Id<"trg">;
   host_binding: HostEventBinding;
   boundary_event_ref: SourceRef;

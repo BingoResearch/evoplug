@@ -19,6 +19,7 @@
 import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 
 import { canonicalHash, compareUtf8, type Hash } from "@evoplug/core";
+import { toolCwdMember, toolExitCodeMember } from "@evoplug/adapter-kit";
 
 import { adapterErr, adapterOk } from "./contract.js";
 import type {
@@ -55,7 +56,6 @@ import {
   CLAUDE_ADAPTER_ID,
   CLAUDE_ADAPTER_VERSION,
   CLAUDE_HOST_ID,
-  CLAUDE_HOST_VERSION,
   CLAUDE_IMPLEMENTATION_HASH
 } from "./manifest.js";
 import {
@@ -101,6 +101,16 @@ function streamId(raw: RawHostEvent): Hash {
   });
 }
 
+/**
+ * Host version reported by the runtime entry, or `unknown` when attach could
+ * not read it (design A.2). The design-time manifest pin is not a runtime
+ * readback, so it never substitutes for this value.
+ */
+function reportedHostVersion(view: ClaudePayloadView): string {
+  const reported = stringMember(view.record, ["__evoplug_host_version"]);
+  return reported === null || reported.trim().length === 0 ? "unknown" : reported.trim();
+}
+
 function buildHostBinding(raw: RawHostEvent, view: ClaudePayloadView): HostEventBindingDraft {
   const ids: NativeIds = raw.native_ids;
   const sourceSeqHint = safeIntegerMember(view.record, ["seq", "sequence", "source_seq"]);
@@ -113,7 +123,7 @@ function buildHostBinding(raw: RawHostEvent, view: ClaudePayloadView): HostEvent
   ]);
   return {
     host_id: raw.host_id,
-    host_version: CLAUDE_HOST_VERSION,
+    host_version: reportedHostVersion(view),
     adapter_id: CLAUDE_ADAPTER_ID,
     adapter_version: CLAUDE_ADAPTER_VERSION,
     implementation_hash: CLAUDE_IMPLEMENTATION_HASH,
@@ -384,7 +394,8 @@ function toolCallParts(raw: RawHostEvent, view: ClaudePayloadView): AdapterResul
       tool_call_id: callId,
       ...(parent === undefined ? {} : { parent_tool_call_id: parent }),
       tool_name: toolName,
-      arguments_ref: valueMemberRef(view, ["tool_input", "arguments", "args", "input"])
+      arguments_ref: valueMemberRef(view, ["tool_input", "arguments", "args", "input"]),
+      cwd: toolCwdMember(view.record)
     },
     originHint: "host_auto",
     isAutoTurn: claudeUnknown(CLAUDE_UNKNOWN_REASON.autoTurnNotApplicable),
@@ -405,7 +416,8 @@ function toolResultParts(raw: RawHostEvent, view: ClaudePayloadView): AdapterRes
       kind: "tool.result",
       tool_call_id: callId,
       status: toolResultStatus(view),
-      text_ref: textMemberRef(view, ["tool_response", "result", "output", "content", "text"])
+      text_ref: textMemberRef(view, ["tool_response", "result", "output", "content", "text"]),
+      exit_code: toolExitCodeMember(view.record)
     },
     originHint: "host_auto",
     isAutoTurn: claudeUnknown(CLAUDE_UNKNOWN_REASON.autoTurnNotApplicable),

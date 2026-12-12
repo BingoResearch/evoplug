@@ -30,6 +30,7 @@ import {
   isJsonValue,
   isSourceRef,
   isWellFormedUnicode,
+  toJsonValue,
   makeErrorEnvelope,
   newId,
   ok
@@ -65,10 +66,17 @@ import type {
 import { activeRegistrationFromDescriptor, adapterDescriptorHash, admitPhaseA, buildHostEventRejection, capabilityBindingKey, computeRegistrationHash, draftBindingMatchesRaw, draftMatchesContract, finalizeNormalizedHostEvent, isInputContract, MAX_HOST_PAYLOAD_BYTES, normalizeToEventDraft, parseRuntimeHumanConfirmationObserved, parseRuntimeConfirmationObservation, resolveHostPayload, selectSourceSeq, validateAdapterDescriptor, validateCapabilityBinding } from "@evoplug/core/host";
 import type { IpcHandler, IpcHandlerContext } from "@evoplug/ipc";
 import type { SqlRow, SqliteConnection } from "@evoplug/storage";
+import type { PreparedHostSourceContextInput } from "./host-source-context.js";
+import type { RequirementScope } from "@evoplug/ledger";
 
 
 
 import type { SessionScopeReadPort, StableEventScope } from "./session-scope.js";
+import { materializeJsonStringMember } from "./host-text-materialization.js";
+import type {
+  SourceUploadPreparation,
+  SourceUploadPreparationOutcome
+} from "./source-upload-preparation.js";
 import { isRecord as sharedIsRecord } from "@evoplug/core";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -79,9 +87,21 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 /* Public dependency contract                                          */
 /* ------------------------------------------------------------------ */
 
+/** One successful ready's in-memory cwd observation (never serialized). */
+export interface HostReadyCwdObservation {
+  readonly session_id: Id<"rts">;
+  readonly session_nonce: string;
+  readonly native_session_id: string;
+  readonly provided_cwd: string | null;
+  readonly pid: number;
+  readonly started_at: number;
+}
+
 /** The wrapped `event.ingest` handler; the runtime never bypasses it. */
 type HostRuntimeIngest = (
-  draft: EventDraft
+  draft: EventDraft,
+  prepared_context?: PreparedHostSourceContextInput | null,
+  transport?: { readonly signal?: AbortSignal; readonly remaining_ms?: number }
 ) => Promise<Result<IngestReceipt, ErrorEnvelope>>;
 
 /** The only adapter-library surface the runtime ingress needs. */
@@ -214,6 +234,13 @@ export interface HostRuntimeProbeLifecyclePort {
 export interface HostRuntimeUploadCommit {
   /** Session re-read by the kernel after the event committed. */
   readonly session: HostRuntimeSessionRow;
+  /**
+   * Kernel-private snapshot of the session as authenticated before this upload
+   * bound any observed native. It is never serialized or returned over IPC;
+   * trusted post-upload consumers use it for permission identity instead of
+   * treating the refreshed server observation as the original identity.
+   */
+  readonly authenticated_session?: HostRuntimeSessionRow;
   readonly request: HostRuntimeUploadRequest;
   readonly result: HostRuntimeUploadResult;
 }
@@ -256,6 +283,25 @@ interface HostRuntimeServiceDeps {
    * human-origin candidate without a new IPC method.
    */
   readonly human_attestation_upload?: (input: HostRuntimeUploadCommit) => void;
+  /**
+   * Kernel-private source preparation. Runs after normalization/mapping and
+   * before `event.ingest`; it may only declare a source and its verified
+   * attestation, never rewrite the event identity or payload.
+   */
+  readonly prepare_source_upload?: SourceUploadPreparation;
+  /**
+   * Kernel-private historical context preparation. It uses only the observed
+   * ready cwd (provided by this attempt) and the approved root/registry state;
+   * it never reads the artifact and never serializes the runtime session.
+   */
+  readonly prepare_source_context?: (input: {
+    readonly session: HostRuntimeSessionRow;
+    readonly observation: HostReadyCwdObservation;
+    readonly native_session_id: string;
+    readonly requirement_scope: RequirementScope | null;
+    readonly raw_hash: Hash;
+    readonly content_hash: Hash | null;
+  }) => Result<PreparedHostSourceContextInput | null, ErrorEnvelope>;
   /**
    * Appendix I.1: one registration can be installed under several host
    * directories. True when this exact config hash was produced by an attach
@@ -515,8 +561,72 @@ function sessionFromRow(row: SqlRow): HostRuntimeSessionRow {
   };
 }
 
-function callFromRow(row: SqlRow): HostRuntimeCallRow {
-  const inputEpoch = asNullableNumber(row, "input_epoch");
+/** Committed FND session that owns one event identity key. */
+function eventSessionId(connection: SqliteConnection, eventKey: string): string | null {
+  const row = connection
+    .prepare<{ session_id: string }>(
+      "SELECT session_id FROM event_log WHERE event_key = :event_key LIMIT 1"
+    )
+    .get({ event_key: eventKey });
+  return typeof row?.session_id === "string" ? row.session_id : null;
+}
+
+/** FND session row for one native host session in this scope. */
+function fndSessionIdForNative(
+  connection: SqliteConnection,
+  hostId: string,
+  configSpace: string,
+  nativeSessionId: string
+): string | null {
+  const row = connection
+    .prepare<{ session_id: string }>(
+      `SELECT session_id FROM session
+        WHERE host_id = :host_id
+          AND config_space = :config_space
+          AND external_session_id = :native_session_id
+        LIMIT 1`
+    )
+    .get({
+      host_id: hostId,
+      config_space: configSpace,
+      native_session_id: nativeSessionId
+    });
+  return typeof row?.session_id === "string" ? row.session_id : null;
+}
+
+/**
+ * Pure rule for the late claim of a host-scoped attach probe, kept exported so
+ * the session and receipt constraints are testable without a full poll.
+ *
+ * A host-scoped probe (`native_session_id=null`) was armed on one committed
+ * receipt. Hosts such as Pi poll each hook once and never repeat that receipt,
+ * so the probe may be answered on a later poll of the same native session. All
+ * of the following must hold; anything else keeps the exact boundary+hook rule:
+ * - the probe's stored boundary names a committed event;
+ * - that event's FND session equals the polling runtime session's FND session;
+ * - the poll's receipt is a committed event in that same FND session.
+ */
+export function lateHostProbeClaimAllowed(input: {
+  readonly kind: string;
+  readonly native_session_id: string | null;
+  readonly call_boundary: string | null;
+  readonly boundary_session_id: string | null;
+  readonly current_session_id: string | null;
+  readonly request_boundary: string | null;
+  readonly request_boundary_session_id: string | null;
+}): boolean {
+  return (
+    input.kind === "probe" &&
+    input.native_session_id === null &&
+    input.call_boundary !== null &&
+    input.boundary_session_id !== null &&
+    input.current_session_id === input.boundary_session_id &&
+    input.request_boundary !== null &&
+    input.request_boundary_session_id === input.boundary_session_id
+  );
+}
+
+function callFromRow(row: SqlRow): HostRuntimeCallRow {  const inputEpoch = asNullableNumber(row, "input_epoch");
   return {
     call_id: asString(row, "call_id"),
     kind: asString(row, "kind") as HostRuntimeCallRow["kind"],
@@ -941,7 +1051,8 @@ function contentUploadError(ref: SourceRef, reason: "unretrievable" | "hash" | "
 
 async function resolveContentRef(
   deps: HostRuntimeServiceDeps,
-  ref: SourceRef
+  ref: SourceRef,
+  raw: ResolvedHostPayload
 ): Promise<Result<{ media_type: "text/plain;charset=utf-8"; encoding: "utf8"; data: string; byte_length: number }, ErrorEnvelope>> {
   const resolved = await deps.source_refs.resolve(ref, { maxBytes: MAX_HOST_PAYLOAD_BYTES });
   if (!resolved.ok) {
@@ -963,11 +1074,19 @@ async function resolveContentRef(
   if (new TextEncoder().encode(text).byteLength !== value.bytes.byteLength) {
     return err(contentUploadError(ref, "utf8"));
   }
+  const decoded = materializeJsonStringMember({
+    ref,
+    raw_canonical_ref: raw.canonical_ref,
+    raw_media_type: raw.media_type,
+    raw_bytes: raw.bytes,
+    resolved_bytes: value.bytes
+  });
+  const materialized = decoded ?? text;
   return ok({
     media_type: "text/plain;charset=utf-8",
     encoding: "utf8",
-    data: text,
-    byte_length: value.bytes.byteLength
+    data: materialized,
+    byte_length: new TextEncoder().encode(materialized).byteLength
   });
 }
 
@@ -1274,14 +1393,146 @@ function encodeSize(data: string): number {
   return Buffer.byteLength(data, "utf8");
 }
 
+/**
+ * Bind the observed normalized native session to the authenticated
+ * `host_session` routing row.
+ *
+ * A one-shot host authenticates with an opaque `instance_key`; the runtime row
+ * starts with that instance key in `native_session_id`. The event's observed
+ * native has already passed `draftBindingMatchesRaw`, `finalizeNormalizedHostEvent`
+ * and `normalizeToEventDraft` when this runs. Only an `ephemeral` `host_session`
+ * is eligible: an evaluator/probe session is never bound, and `instance_key` is
+ * untouched. The CAS is keyed by the authenticated session id, registration and
+ * expected current native. A zero-row CAS is re-read: the same mapped native is
+ * an idempotent concurrent bind, while a revoked, expired, changed or
+ * conflicting row is rejected. Another runtime session id is never borrowed.
+ */
+function bindObservedHostSessionNative(input: {
+  readonly connection: SqliteConnection;
+  readonly session: HostRuntimeSessionRow;
+  readonly mapped_native: string;
+  readonly now: number;
+  readonly remaining_ms: () => number;
+  readonly signal: AbortSignal;
+}): Result<HostRuntimeSessionRow, ErrorEnvelope> {
+  if (input.signal.aborted) {
+    return {
+      ok: false,
+      status: "rejected",
+      error: runtimeError("E_CANCELLED", "host_runtime_session", "deadline", { kind: "none" })
+    };
+  }
+  if (input.remaining_ms() < 1) {
+    return {
+      ok: false,
+      status: "rejected",
+      error: runtimeError(
+        "E_DEADLINE_EXCEEDED",
+        "host_runtime_session",
+        "deadline",
+        { kind: "none" },
+        true
+      )
+    };
+  }
+  const session = input.session;
+  if (
+    session.session_role !== "host_session" ||
+    !session.ephemeral ||
+    input.mapped_native.length === 0
+  ) {
+    return ok(session);
+  }
+  const now = input.now;
+  input.connection
+    .prepare(
+      `UPDATE host_runtime_session
+          SET native_session_id = :mapped_native,
+              last_seen_at = :now
+        WHERE session_id = :session_id
+          AND state = 'ready'
+          AND session_role = 'host_session'
+          AND ephemeral = 1
+          AND registration_hash = :registration_hash
+          AND host_id = :expected_host_id
+          AND mode = :expected_mode
+          AND config_space = :expected_config_space
+          AND adapter_id = :expected_adapter_id
+          AND adapter_version = :expected_adapter_version
+          AND implementation_hash = :expected_implementation_hash
+          AND host_version = :expected_host_version
+          AND session_nonce = :expected_nonce
+          AND config_hash = :expected_config_hash
+          AND artifact_hash = :expected_artifact_hash
+          AND instance_key IS :expected_instance_key
+          AND lease_expires_at > :now
+          AND native_session_id IS :expected_native`
+    )
+    .run({
+      mapped_native: input.mapped_native,
+      now,
+      session_id: session.session_id,
+      registration_hash: session.registration_hash,
+      expected_host_id: session.host_id,
+      expected_mode: session.mode,
+      expected_config_space: session.config_space,
+      expected_adapter_id: session.adapter_id,
+      expected_adapter_version: session.adapter_version,
+      expected_implementation_hash: session.implementation_hash,
+      expected_host_version: session.host_version,
+      expected_nonce: session.session_nonce,
+      expected_config_hash: session.config_hash,
+      expected_artifact_hash: session.artifact_hash,
+      expected_instance_key: session.instance_key,
+      expected_native: session.native_session_id
+    });
+  const current = readSession(input.connection, session.session_id);
+  if (current === null) {
+    return { ok: false, status: "rejected", error: sessionError() };
+  }
+  if (
+    current.state !== "ready" ||
+    current.session_role !== "host_session" ||
+    !current.ephemeral ||
+    current.registration_hash !== session.registration_hash ||
+    current.host_id !== session.host_id ||
+    current.mode !== session.mode ||
+    current.config_space !== session.config_space ||
+    current.adapter_id !== session.adapter_id ||
+    current.adapter_version !== session.adapter_version ||
+    current.implementation_hash !== session.implementation_hash ||
+    current.host_version !== session.host_version ||
+    current.session_nonce !== session.session_nonce ||
+    current.config_hash !== session.config_hash ||
+    current.artifact_hash !== session.artifact_hash ||
+    current.instance_key !== session.instance_key ||
+    current.lease_expires_at <= now
+  ) {
+    return { ok: false, status: "rejected", error: sessionError() };
+  }
+  if (current.native_session_id === input.mapped_native) {
+    return ok(current);
+  }
+  return {
+    ok: false,
+    status: "rejected",
+    error: conflictError("session.native_session_id", "changed")
+  };
+}
+
 async function runHostCorePath(
   deps: HostRuntimeServiceDeps,
   context: UploadContext,
   scopeClaim: StableEventScope | undefined,
-  remainingMs: number
+  remainingMs: number,
+  prepareSource: boolean,
+  signal: AbortSignal,
+  observation: HostReadyCwdObservation | null
 ): Promise<Result<HostRuntimeUploadResult, ErrorEnvelope>> {
   const { upload, session, registration, active, adapter } = context;
   const now = deps.now();
+  const deadlineAt = now + Math.max(0, remainingMs);
+  const remaining = (): number => Math.max(0, deadlineAt - deps.now());
 
   const peer = {
     adapter_id: session.adapter_id,
@@ -1468,7 +1719,7 @@ async function runHostCorePath(
         : finalized.event,
     origin,
     resolvers: {
-      resolveContent: (ref: SourceRef) => resolveContentRef(deps, ref),
+      resolveContent: (ref: SourceRef) => resolveContentRef(deps, ref, resolved),
       resolveJsonArguments: (ref: SourceRef) => resolveJsonArgumentsRef(deps, ref)
     }
   });
@@ -1476,7 +1727,137 @@ async function runHostCorePath(
     return mapped;
   }
 
-  const receipt = await deps.ingest(mapped.value);
+  const boundSession = bindObservedHostSessionNative({
+    connection: deps.connection,
+    session,
+    mapped_native: mapped.value.native_session_id,
+    now: deps.now(),
+    remaining_ms: remaining,
+    signal
+  });
+  if (!boundSession.ok) {
+    return { ok: false, status: boundSession.status, error: boundSession.error };
+  }
+  const effectiveSession = boundSession.value;
+
+  let declaredSource = false;
+  let declaredScope: RequirementScope | null = null;
+  let ingestDraft = mapped.value;
+  if (prepareSource && deps.prepare_source_upload !== undefined) {
+    const beforeDraftText = canonicalJsonText(toJsonValue(mapped.value));
+    const beforeRawHash = hashBytes(resolved.bytes);
+    const beforeEventKey = mapped.value.event_identity_key;
+    const beforeNativeSession = mapped.value.native_session_id;
+    const beforePayload = mapped.value.payload;
+    const beforeContent =
+      beforePayload.kind === "input.received" ? beforePayload.content.data : null;
+    const prepared = await deps.prepare_source_upload({
+      draft: mapped.value,
+      resolved,
+      session: effectiveSession,
+      received_at: upload.received_at,
+      remaining_ms: remaining,
+      signal
+    });
+    if (
+      canonicalJsonText(toJsonValue(mapped.value)) !== beforeDraftText ||
+      hashBytes(resolved.bytes) !== beforeRawHash ||
+      mapped.value.event_identity_key !== beforeEventKey ||
+      mapped.value.native_session_id !== beforeNativeSession ||
+      mapped.value.payload.kind !== beforePayload.kind ||
+      (beforeContent !== null &&
+        (mapped.value.payload.kind !== "input.received" ||
+          mapped.value.payload.content.data !== beforeContent))
+    ) {
+      return err(
+        runtimeError("E_CONFLICT", "source_upload_preparation", "conflict", {
+          kind: "field",
+          path: "draft",
+          rule: "mutated_during_preparation"
+        })
+      );
+    }
+    if (!prepared.ok) {
+      return { ok: false, status: prepared.status, error: prepared.error };
+    }
+    if (signal.aborted) {
+      return err(runtimeError("E_CANCELLED", "source_upload_preparation", "deadline", { kind: "none" }));
+    }
+    if (remaining() < 1) {
+      return err(
+        runtimeError("E_DEADLINE_EXCEEDED", "source_upload_preparation", "deadline", { kind: "none" }, true)
+      );
+    }
+    const outcome: SourceUploadPreparationOutcome = prepared.value;
+    if (outcome.kind === "declared") {
+      declaredSource = true;
+      declaredScope = outcome.source.scope;
+      const originalPayload = mapped.value.payload;
+      if (originalPayload.kind !== "input.received") {
+        return err(
+          runtimeError("E_SCHEMA", "source_upload_preparation", "schema", {
+            kind: "field",
+            path: "payload.kind",
+            rule: "input_received"
+          })
+        );
+      }
+      const original = mapped.value;
+      const patchedPayload = {
+        ...originalPayload,
+        directive_strength: "explicit" as const
+      };
+      ingestDraft =
+        outcome.human_attestation === null
+          ? { ...original, payload: patchedPayload }
+          : {
+              ...original,
+              origin: "human",
+              origin_basis: "host_capability",
+              human_attestation: outcome.human_attestation,
+              payload: patchedPayload
+            };
+      const ingestedPayload = ingestDraft.payload;
+      if (
+        ingestDraft.event_identity_key !== original.event_identity_key ||
+        ingestDraft.native_session_id !== original.native_session_id ||
+        ingestedPayload.kind !== "input.received" ||
+        ingestedPayload.content.data !== originalPayload.content.data
+      ) {
+        return err(
+          runtimeError("E_CONFLICT", "source_upload_preparation", "conflict", {
+            kind: "field",
+            path: "draft",
+            rule: "identity_or_content_changed"
+          })
+        );
+      }
+    }
+  }
+
+  let preparedContext: PreparedHostSourceContextInput | null = null;
+  if (declaredSource && observation !== null && deps.prepare_source_context !== undefined) {
+    const contentHash =
+      mapped.value.payload.kind === "input.received"
+        ? hashBytes(new TextEncoder().encode(mapped.value.payload.content.data))
+        : null;
+    const contextOutcome = deps.prepare_source_context({
+      session: effectiveSession,
+      observation,
+      native_session_id: mapped.value.native_session_id,
+      requirement_scope: declaredScope,
+      raw_hash: resolved.payload_hash,
+      content_hash: contentHash
+    });
+    if (!contextOutcome.ok) {
+      return { ok: false, status: contextOutcome.status, error: contextOutcome.error };
+    }
+    preparedContext = contextOutcome.value;
+  }
+  const receipt = await deps.ingest(ingestDraft, preparedContext, {
+    signal,
+    remaining_ms: remaining()
+  });
   if (!receipt.ok) {
     return receipt;
   }
@@ -1486,6 +1867,77 @@ async function runHostCorePath(
     receipt: receipt.value,
     rejection: null
   });
+}
+
+/**
+ * Native session recorded for a committed event through the canonical
+ * `event_log.session_id -> session.external_session_id` join. This is the same
+ * link the ledger event reader uses. A legacy upload row may have no audit
+ * session (`session_id` was added later and is nullable), so this canonical
+ * link is the fallback proof of the historical native session.
+ */
+function canonicalNativeSessionId(
+  connection: SqliteConnection,
+  eventId: string
+): string | null {
+  const row = connection
+    .prepare<SqlRow>(
+      `SELECT s.external_session_id AS native_session_id
+         FROM event_log e
+         LEFT JOIN session s ON s.session_id = e.session_id
+        WHERE e.event_id = :event_id
+        LIMIT 1`
+    )
+    .get({ event_id: eventId });
+  if (row === undefined) return null;
+  const native = row["native_session_id"];
+  return typeof native === "string" && native.length > 0 ? native : null;
+}
+
+function persistedIngestReceipt(
+  connection: SqliteConnection,
+  eventId: string
+): IngestReceipt | null {
+  const row = connection
+    .prepare<SqlRow>(
+      `SELECT event_id, event_key, commit_seq, watermark, task_id, branch_id,
+              session_id, input_id, input_epoch, goal_version, config_version
+         FROM event_log WHERE event_id = :event_id`
+    )
+    .get({ event_id: eventId });
+  if (row === undefined) return null;
+  const eventKey = asString(row, "event_key");
+  const taskId = asString(row, "task_id");
+  const branchId = asString(row, "branch_id");
+  const sessionId = asString(row, "session_id");
+  const goalVersion = asString(row, "goal_version");
+  const configVersion = asString(row, "config_version");
+  if (
+    eventKey === "" ||
+    taskId === "" ||
+    branchId === "" ||
+    sessionId === "" ||
+    goalVersion === "" ||
+    configVersion === ""
+  ) {
+    return null;
+  }
+  const inputId = asNullableString(row, "input_id");
+  const inputEpoch = row["input_epoch"];
+  return {
+    event_id: eventId,
+    event_key: eventKey as Hash,
+    commit_seq: asNumber(row, "commit_seq"),
+    watermark: asNumber(row, "watermark"),
+    duplicate: true,
+    task_id: taskId,
+    branch_id: branchId,
+    session_id: sessionId,
+    ...(inputId === null ? {} : { input_id: inputId }),
+    ...(typeof inputEpoch === "number" ? { input_epoch: inputEpoch } : {}),
+    goal_version: goalVersion,
+    config_version: configVersion
+  };
 }
 
 /* ------------------------------------------------------------------ */
@@ -2276,6 +2728,24 @@ async function validateIssuedResultAgainstRequest(
 /* ------------------------------------------------------------------ */
 
 export function createHostRuntimeServices(deps: HostRuntimeServiceDeps): HostRuntimeHandlers {
+  // Bounded in-memory observations of successful ready requests. They carry the
+  // cwd this attempt actually provided; they are never persisted, logged or
+  // serialized, and a cold/old process has none.
+  const readyObservations = new Map<string, HostReadyCwdObservation>();
+  const READY_OBSERVATION_LIMIT = 256;
+  function observationKey(sessionId: string, nonce: string): string {
+    return `${sessionId}|${nonce}`;
+  }
+  function recordReadyObservation(observation: HostReadyCwdObservation): void {
+    const key = observationKey(observation.session_id, observation.session_nonce);
+    readyObservations.delete(key);
+    readyObservations.set(key, observation);
+    while (readyObservations.size > READY_OBSERVATION_LIMIT) {
+      const oldest = readyObservations.keys().next().value;
+      if (oldest === undefined) break;
+      readyObservations.delete(oldest);
+    }
+  }
   const limits: HostRuntimeLimits = {
     max_payload_bytes: Math.min(
       deps.limits?.max_payload_bytes ?? DEFAULT_HOST_RUNTIME_LIMITS.max_payload_bytes,
@@ -2287,6 +2757,129 @@ export function createHostRuntimeServices(deps: HostRuntimeServiceDeps): HostRun
   const pollInterval = Math.max(1, deps.poll_interval_ms ?? 50);
   const nonceOf = deps.random_nonce ?? ((): string => randomBytes(24).toString("base64url"));
   const activePolls = new Set<string>();
+
+  /**
+   * Observation uploads that arrived before the session had any admitted
+   * input. A non-input contract needs a stable event scope, and a scope only
+   * exists after the first input commits, so a one-shot hook host's first
+   * `SessionStart` was rejected with `E_EVENT_SCOPE_UNBOUND` and lost. Hold
+   * the raw upload per (registration, native session) and replay it once that
+   * input is committed. Bounds stop a host that never prompts from growing
+   * kernel memory, and the native-session key keeps one session's queue from
+   * leaking into another.
+   */
+  interface StagedObservationUpload {
+    readonly upload: RawHostEventUpload;
+    readonly staged_at: number;
+  }
+  const stagedObservations = new Map<string, StagedObservationUpload[]>();
+  const stagingFlushes = new Set<string>();
+  const STAGED_MAX_PER_SESSION = 8;
+  const STAGED_MAX_SESSIONS = 64;
+  const STAGED_MAX_AGE_MS = 10 * 60 * 1_000;
+  const STAGED_MAX_BYTES_PER_SESSION = 524_288;
+
+  function stagedKey(session: HostRuntimeSessionRow, nativeSession: string): string {
+    return `${session.registration_hash}\u0000${nativeSession}`;
+  }
+
+  function pruneStagedObservations(now: number): void {
+    for (const [key, entries] of stagedObservations) {
+      const live = entries.filter((entry) => now - entry.staged_at <= STAGED_MAX_AGE_MS);
+      if (live.length === 0) stagedObservations.delete(key);
+      else if (live.length !== entries.length) stagedObservations.set(key, live);
+    }
+    while (stagedObservations.size > STAGED_MAX_SESSIONS) {
+      const oldest = stagedObservations.keys().next().value;
+      if (oldest === undefined) break;
+      stagedObservations.delete(oldest);
+    }
+  }
+
+  function stageObservation(
+    session: HostRuntimeSessionRow,
+    nativeSession: string,
+    upload: RawHostEventUpload,
+    now: number
+  ): void {
+    pruneStagedObservations(now);
+    const key = stagedKey(session, nativeSession);
+    const entries = (stagedObservations.get(key) ?? []).filter(
+      (entry) => now - entry.staged_at <= STAGED_MAX_AGE_MS
+    );
+    // A host retry replaces its earlier attempt instead of queueing twice.
+    const kept = entries.filter((entry) => entry.upload.raw_event_id !== upload.raw_event_id);
+    kept.push({ upload, staged_at: now });
+    let bytes = kept.reduce((sum, entry) => sum + entry.upload.payload.byte_length, 0);
+    while (
+      (kept.length > STAGED_MAX_PER_SESSION || bytes > STAGED_MAX_BYTES_PER_SESSION) &&
+      kept.length > 0
+    ) {
+      const dropped = kept.shift();
+      bytes -= dropped?.upload.payload.byte_length ?? 0;
+    }
+    if (kept.length === 0) stagedObservations.delete(key);
+    else stagedObservations.set(key, kept);
+  }
+
+  /**
+   * Replays the queue in arrival order. A failure never fails the input that
+   * triggered it: the observation is best-effort and the original upload ACK
+   * already reported it as not yet admitted.
+   */
+  async function flushStagedObservations(
+    session: HostRuntimeSessionRow,
+    nativeSession: string,
+    context: IpcHandlerContext<"host.runtime.upload">
+  ): Promise<void> {
+    const key = stagedKey(session, nativeSession);
+    const entries = stagedObservations.get(key);
+    if (entries === undefined || entries.length === 0 || stagingFlushes.has(key)) return;
+    stagingFlushes.add(key);
+    try {
+      stagedObservations.delete(key);
+      const now = deps.now();
+      const live = entries.filter((entry) => now - entry.staged_at <= STAGED_MAX_AGE_MS);
+      for (let index = 0; index < live.length; index += 1) {
+        const entry = live[index];
+        if (entry === undefined) continue;
+        const scope = await deps.session_scope.get({
+          host_id: session.host_id,
+          config_space: session.config_space,
+          native_session_id: nativeSession,
+          remaining_ms: Math.max(1, context.remaining_ms),
+          signal: context.signal
+        });
+        if (!scope.ok || scope.value === null) {
+          // Still unbound (or unreadable): keep the remainder for the next
+          // input instead of dropping it.
+          for (const rest of live.slice(index)) {
+            stageObservation(session, nativeSession, rest.upload, now);
+          }
+          return;
+        }
+        const current = readSession(deps.connection, session.session_id) ?? session;
+        const replay: IpcHandlerContext<"host.runtime.upload"> = {
+          ...context,
+          request_id: newId("ipc"),
+          params: {
+            schema_version: "rsi.host_runtime_upload/1",
+            session_id: current.session_id,
+            session_nonce: current.session_nonce,
+            upload: entry.upload
+          } as never,
+          signal: new AbortController().signal
+        };
+        try {
+          await upload(replay);
+        } catch {
+          // Replay is best-effort; a later retry stages the event again.
+        }
+      }
+    } finally {
+      stagingFlushes.delete(key);
+    }
+  }
 
   function leaseDuration(ephemeral: boolean, instance_key?: string | null): number {
     // Appendix Q.2: the MCP confirmation process is a long-lived child of the
@@ -2458,25 +3051,26 @@ export function createHostRuntimeServices(deps: HostRuntimeServiceDeps): HostRun
                 artifact_hash, expected_previous_hash, state, written_hash, config_hash,
                 created_at, applied_at
            FROM adapter_registration
-          WHERE host_id = :host_id AND mode = :mode AND config_space = :config_space
-            AND state = 'applied'`
+          WHERE host_id = :host_id AND config_space = :config_space
+            AND registration_hash = :registration_hash AND state = 'applied'`
       )
       .all({
         host_id: request.host_id,
-        mode: request.mode,
-        config_space: request.config_space
+        config_space: request.config_space,
+        registration_hash: request.registration_hash
       });
     if (applied.length !== 1) {
       const inflight = deps.connection
         .prepare<SqlRow>(
           `SELECT COUNT(*) AS total FROM adapter_registration
-            WHERE host_id = :host_id AND mode = :mode AND config_space = :config_space
+            WHERE host_id = :host_id AND config_space = :config_space
+              AND registration_hash = :registration_hash
               AND state IN ('intent','applying','unknown')`
         )
         .get({
           host_id: request.host_id,
-          mode: request.mode,
-          config_space: request.config_space
+          config_space: request.config_space,
+          registration_hash: request.registration_hash
         });
       if (applied.length === 0 && inflight !== undefined && asNumber(inflight, "total") > 0) {
         return err(
@@ -2490,11 +3084,18 @@ export function createHostRuntimeServices(deps: HostRuntimeServiceDeps): HostRun
       return err(unboundError());
     }
     const row = registrationFromRow(applied[0] as SqlRow);
+    // A runtime that detects a real TUI reports interactive even when attach
+    // registered the adapter's non-interactive default (print/exec/server).
+    // Only that one widening is allowed; every other mode mismatch stays
+    // unbound. The registration identity below still uses `row.mode`.
+    const modeCompatible =
+      request.mode === row.mode ||
+      (request.mode === "interactive" && row.mode !== "interactive");
     if (
       request.registration_hash !== row.registration_hash ||
       request.adapter_id !== row.adapter_id ||
       request.host_id !== row.host_id ||
-      request.mode !== row.mode ||
+      !modeCompatible ||
       request.config_space !== row.config_space ||
       request.adapter_version !== row.adapter_version ||
       request.implementation_hash !== row.implementation_hash
@@ -2601,7 +3202,7 @@ export function createHostRuntimeServices(deps: HostRuntimeServiceDeps): HostRun
           session_id: sessionId,
           session_nonce: nonce,
           host_id: row.host_id,
-          mode: row.mode,
+          mode: request.mode,
           config_space: row.config_space,
           adapter_id: row.adapter_id,
           adapter_version: row.adapter_version,
@@ -2628,32 +3229,47 @@ export function createHostRuntimeServices(deps: HostRuntimeServiceDeps): HostRun
       sessionId = prior.session_id;
       // A new host process can reuse this runtime session when the host keeps
       // its native session id (Pi resumes the same session id across CLI
-      // processes). Calls armed for the previous process cannot be rendered
-      // by it any more; leaving them `pending`/`issued` blocked every later
-      // confirmation arm with `live_call` until the 5-minute deadline. Expire
-      // the pre-existing calls of this session before the new process polls.
+      // processes). A resident host that changed pid restarted: calls armed
+      // for the previous process cannot be rendered by it any more, and
+      // leaving them `pending`/`issued` blocked every later confirmation arm
+      // with `live_call` until the 5-minute deadline. Expire them before the
+      // new process polls.
+      //
+      // One-shot hook hosts (Claude Code, Codex, OpenHands) are different:
+      // every hook event starts a new process while the native session stays
+      // the same. A pid change is normal, not a host restart. Expiring the
+      // call here made the outbox retry it as `uncertain` on every hook and
+      // the delivery never reached the model. Leave the call in place: the
+      // process that owns the matching hook event and boundary can still
+      // poll it. An issued call from a process that died is resolved by the
+      // normal deadline sweep, which is the honest outcome.
       if (prior.pid !== request.pid) {
-        deps.connection
-          .prepare(
-            `UPDATE host_runtime_call SET state = 'expired', updated_at = :now
-              WHERE registration_hash = :registration_hash
-                AND state IN ('pending','issued')
-                AND created_at < :started_at
-                AND (issued_session_id = :session_id
-                     OR (issued_session_id IS NULL AND native_session_id = :native_session_id))`
-          )
-          .run({
-            registration_hash: row.registration_hash,
-            session_id: prior.session_id,
-            native_session_id: prior.native_session_id,
-            started_at: request.started_at,
-            now
-          });
+        const oneShotHookHost =
+          request.ephemeral === true && request.session_role === "host_session";
+        if (!oneShotHookHost) {
+          deps.connection
+            .prepare(
+              `UPDATE host_runtime_call SET state = 'expired', updated_at = :now
+                WHERE registration_hash = :registration_hash
+                  AND state IN ('pending','issued')
+                  AND created_at < :started_at
+                  AND (issued_session_id = :session_id
+                       OR (issued_session_id IS NULL AND native_session_id = :native_session_id))`
+            )
+            .run({
+              registration_hash: row.registration_hash,
+              session_id: prior.session_id,
+              native_session_id: prior.native_session_id,
+              started_at: request.started_at,
+              now
+            });
+        }
       }
       deps.connection
         .prepare(
           `UPDATE host_runtime_session SET
              session_nonce = :session_nonce,
+             mode = :mode,
              pid = :pid,
              started_at = :started_at,
              last_seen_at = :last_seen_at,
@@ -2670,6 +3286,7 @@ export function createHostRuntimeServices(deps: HostRuntimeServiceDeps): HostRun
         )
         .run({
           session_nonce: nonce,
+          mode: request.mode,
           pid: request.pid,
           started_at: request.started_at,
           last_seen_at: now,
@@ -2687,6 +3304,14 @@ export function createHostRuntimeServices(deps: HostRuntimeServiceDeps): HostRun
 
     const readySession = readSession(deps.connection, sessionId);
     if (readySession !== null) {
+      recordReadyObservation({
+        session_id: readySession.session_id,
+        session_nonce: readySession.session_nonce,
+        native_session_id: readySession.native_session_id ?? "",
+        provided_cwd: request.working_directory ?? null,
+        pid: readySession.pid,
+        started_at: readySession.started_at
+      });
       runLifecycleHook(() => deps.lifecycle?.onSessionReady?.({ session: readySession }));
     }
 
@@ -2767,6 +3392,8 @@ export function createHostRuntimeServices(deps: HostRuntimeServiceDeps): HostRun
         )
       );
     }
+    const existingReceiptRef =
+      existingUpload === undefined ? null : asNullableString(existingUpload, "receipt_ref");
 
     const registration = deps.connection
       .prepare<SqlRow>(
@@ -2805,6 +3432,54 @@ export function createHostRuntimeServices(deps: HostRuntimeServiceDeps): HostRun
       config_space: registrationRow.config_space,
       applied_at: registrationRow.applied_at ?? registrationRow.created_at
     });
+    if (existingReceiptRef !== null && existingUpload !== undefined) {
+      const replayConflict = (): Promise<Result<HostRuntimeUploadResult, ErrorEnvelope>> =>
+        Promise.resolve(
+          err(
+            runtimeError("E_IDEMPOTENCY_CONFLICT", "host_runtime_upload", "conflict", {
+              kind: "idempotency",
+              key: uploadValue.raw_event_id,
+              existing_hash: uploadValue.payload_hash,
+              incoming_hash: uploadValue.payload_hash
+            })
+          )
+        );
+      // The durable key is (registration_hash, raw_event_id); the audit session
+      // id is not part of it. For a committed event, the canonical
+      // `event_log.session_id -> session.external_session_id` link is the
+      // immutable native identity. The audit runtime session is only a fallback
+      // when it actually stores a physical native id: an ephemeral runtime
+      // session stores the ready-time instance key there, which is an opaque
+      // alias, not the event's native session.
+      const auditSessionId = hasSessionColumn
+        ? asNullableString(existingUpload, "session_id")
+        : null;
+      const auditSession =
+        auditSessionId === null ? null : readSession(deps.connection, auditSessionId);
+      const auditNative =
+        auditSession !== null && !auditSession.ephemeral
+          ? auditSession.native_session_id
+          : null;
+      const canonicalNative = canonicalNativeSessionId(deps.connection, existingReceiptRef);
+      const historicalNative = canonicalNative ?? auditNative;
+      if (historicalNative === null) {
+        return replayConflict();
+      }
+      // The upload's declared native id is the event's native identity. It must
+      // match the committed event. Do not hard-compare it with the current
+      // runtime session native: that field can be an ephemeral instance alias
+      // or a legal resident rebind, and neither changes the old event's native.
+      const payloadNative = uploadValue.native_ids.session_id;
+      if (payloadNative !== undefined && payloadNative !== historicalNative) {
+        return replayConflict();
+      }
+      const receipt = persistedIngestReceipt(deps.connection, existingReceiptRef);
+      if (receipt === null) {
+        return Promise.resolve(err(internalRuntimeError("kernel.host_runtime_upload_receipt_missing")));
+      }
+      touchSession(session);
+      return Promise.resolve(ok({ state: "duplicate", receipt, rejection: null }));
+    }
 
     // Persist the upload idempotency key before the host-core path so a
     // concurrent retry observes the same `(registration_hash, raw_event_id)`.
@@ -2912,6 +3587,15 @@ export function createHostRuntimeServices(deps: HostRuntimeServiceDeps): HostRun
         return scope;
       }
       if (scope.value === null) {
+        // No input has been admitted yet. Stage the observation instead of
+        // dropping it and report "not admitted" without a rejection reason:
+        // the flush after the first input binds it to the real scope. Without
+        // a native session there is nothing to key the queue on, so the old
+        // rejection stays.
+        if (nativeSession !== undefined) {
+          stageObservation(session, nativeSession, uploadValue, now);
+          return ok({ state: "rejected", receipt: null, rejection: null });
+        }
         reportUploadDiagnostic({
           session_id: session.session_id,
           host_event: uploadValue.host_event,
@@ -2935,12 +3619,17 @@ export function createHostRuntimeServices(deps: HostRuntimeServiceDeps): HostRun
       scopeClaim = scope.value;
     }
 
+    const observation =
+      readyObservations.get(observationKey(session.session_id, session.session_nonce)) ?? null;
     return runHostCorePath(
       deps,
       { upload: uploadValue, session, registration: registrationRow, active, adapter },
       scopeClaim,
-      context.remaining_ms
-    ).then((rawOutcome) => {
+      context.remaining_ms,
+      existingUpload === undefined || asNullableString(existingUpload, "receipt_ref") === null,
+      context.signal,
+      observation
+    ).then(async (rawOutcome) => {
       if (!rawOutcome.ok || rawOutcome.value.receipt === null) {
         if (!rawOutcome.ok) {
           reportUploadDiagnostic({
@@ -3047,6 +3736,7 @@ export function createHostRuntimeServices(deps: HostRuntimeServiceDeps): HostRun
           const committedSession = readSession(deps.connection, session.session_id) ?? session;
           deps.human_attestation_upload({
             session: committedSession,
+            authenticated_session: session,
             request: {
               schema_version: "rsi.host_runtime_upload/1",
               session_id: session.session_id,
@@ -3058,6 +3748,18 @@ export function createHostRuntimeServices(deps: HostRuntimeServiceDeps): HostRun
         } catch {
           // The ACK is already decided; the hook owns its diagnostics.
         }
+      }
+      // The first committed input creates the stable scope that pre-input
+      // observations were waiting for; bind and commit them now, before the
+      // hook process that carried them exits.
+      if (
+        outcome.ok &&
+        outcome.value.receipt !== null &&
+        nativeSession !== undefined &&
+        contractMatches[0] !== undefined &&
+        isInputContract(contractMatches[0])
+      ) {
+        await flushStagedObservations(session, nativeSession, context);
       }
       return outcome;
     });
@@ -3185,10 +3887,34 @@ export function createHostRuntimeServices(deps: HostRuntimeServiceDeps): HostRun
               `evoplug kernel: poll_call_probe call=${row.call_id} state=${row.state} boundary=${String(row.boundary_event_key)} hook=${String(row.hook_event)} request_boundary=${String(request.event_identity_key)} request_hook=${String(request.hook_event)}\n`
             );
           }
-          if (row.boundary_event_key !== request.event_identity_key) {
+          const currentFndSession =
+            current.native_session_id === null
+              ? null
+              : fndSessionIdForNative(
+                  deps.connection,
+                  current.host_id,
+                  current.config_space,
+                  current.native_session_id
+                );
+          const hostScopedProbe = lateHostProbeClaimAllowed({
+            kind: row.kind,
+            native_session_id: row.native_session_id,
+            call_boundary: row.boundary_event_key,
+            boundary_session_id:
+              row.boundary_event_key === null
+                ? null
+                : eventSessionId(deps.connection, row.boundary_event_key),
+            current_session_id: currentFndSession,
+            request_boundary: request.event_identity_key,
+            request_boundary_session_id:
+              request.event_identity_key === null
+                ? null
+                : eventSessionId(deps.connection, request.event_identity_key)
+          });
+          if (row.boundary_event_key !== request.event_identity_key && !hostScopedProbe) {
             continue;
           }
-          if (row.hook_event !== request.hook_event) {
+          if (row.hook_event !== request.hook_event && !hostScopedProbe) {
             continue;
           }
           // A probe/confirmation call belongs to one native session. The
@@ -3199,6 +3925,19 @@ export function createHostRuntimeServices(deps: HostRuntimeServiceDeps): HostRun
           if (
             row.kind === "probe" &&
             row.native_session_id !== null &&
+            row.native_session_id !== current.native_session_id
+          ) {
+            continue;
+          }
+          // A delivery is addressed to the native session that produced its
+          // trigger. A resident runtime serves several native sessions, so a
+          // sibling's poll must not render (and answer) this reminder. The
+          // one-shot pid-rotation case keeps the same native session id and
+          // therefore still matches.
+          if (
+            row.kind === "deliver" &&
+            row.native_session_id !== null &&
+            current.native_session_id !== null &&
             row.native_session_id !== current.native_session_id
           ) {
             continue;

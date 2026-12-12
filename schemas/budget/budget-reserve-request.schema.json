@@ -386,9 +386,10 @@
           "maxLength": 128
         },
         "deadline_ms": {
+          "description": "Absolute Unix epoch milliseconds (not a relative duration). Values below 1000000000000 or below the current time are rejected as E_SCHEMA rather than as deadline_too_short.",
           "type": "integer",
-          "minimum": 1,
-          "maximum": 600000
+          "minimum": 1000000000000,
+          "maximum": 9007199254740991
         }
       }
     },

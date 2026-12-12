@@ -238,6 +238,7 @@ export const STATE_ROW_COLUMNS: Readonly<Record<string, readonly StateRowColumn[
     { name: "stale_reason", type: "string", nullable: true, json_text: false },
     { name: "content_hash", type: "string", nullable: false, json_text: false },
     { name: "row_version", type: "number", nullable: false, json_text: false },
+    { name: "stale_trigger_event_id", type: "string", nullable: true, json_text: false },
   ],
   "rsi.fact_verification_row/1": [
     { name: "fact_id", type: "string", nullable: false, json_text: false },

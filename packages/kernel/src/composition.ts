@@ -162,6 +162,8 @@ export function composeKernelHandlers(options: ComposeKernelOptions): KernelComp
     "cli.execute": services["cli.execute"] ?? unavailable("cli.execute"),
     "host.attach.execute":
       services["host.attach.execute"] ?? unavailable("host.attach.execute"),
+    "host.attach.probe_control":
+      services["host.attach.probe_control"] ?? unavailable("host.attach.probe_control"),
     "maintenance.gc": gcHandler(environment.gc),
     "config.space.capture":
       services["config.space.capture"] ?? unavailable("config.space.capture"),
@@ -181,7 +183,9 @@ export function composeKernelHandlers(options: ComposeKernelOptions): KernelComp
     "config.trial.reconcile":
       services["config.trial.reconcile"] ?? unavailable("config.trial.reconcile"),
     "config.promotion.collect":
-      services["config.promotion.collect"] ?? unavailable("config.promotion.collect")
+      services["config.promotion.collect"] ?? unavailable("config.promotion.collect"),
+    "jev.provision.execute":
+      services["jev.provision.execute"] ?? unavailable("jev.provision.execute")
   };
 
   const missing: KernelDomainMethod[] = [];

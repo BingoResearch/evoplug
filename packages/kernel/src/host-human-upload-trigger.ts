@@ -27,6 +27,7 @@
 import {
   canonicalHash,
   isId,
+  makeErrorEnvelope,
   newId,
   type ErrorEnvelope,
   type Hash,
@@ -35,6 +36,7 @@ import {
   type Result
 } from "@evoplug/core";
 import {
+  capabilityBindingKey,
   validateCapabilityBinding,
   type CapabilityBinding,
   type HostEventBinding,
@@ -63,9 +65,15 @@ export interface UploadHumanCandidate {
   readonly capability_id: Id<"cap">;
 }
 
-/** Exact post-commit input; all three fields are kernel-owned. */
+/** Exact post-commit input; all fields are kernel-owned. */
 export interface UploadHumanCommitInput {
+  /** Latest server observation, refreshed after the event committed. */
   readonly session: HostRuntimeSessionRow;
+  /**
+   * Original authenticated session snapshot from before this upload bound a
+   * physical native. Trusted internal hook only; never IPC/publicResult.
+   */
+  readonly authenticated_session?: HostRuntimeSessionRow;
   readonly request: HostRuntimeUploadRequest;
   readonly result: HostRuntimeUploadResult;
 }
@@ -239,11 +247,11 @@ function isCandidateOrigin(origin: string, originBasis: string): boolean {
 
 function buildHostBinding(
   session: HostRuntimeSessionRow,
+  nativeSessionId: string,
   request: HostRuntimeUploadRequest,
   event: UploadEventRow
 ): HostEventBinding | null {
-  const nativeSessionId = session.native_session_id;
-  if (nativeSessionId === null || nativeSessionId.length === 0) return null;
+  if (nativeSessionId.length === 0) return null;
   const payloadNative = request.upload.native_ids.session_id;
   if (payloadNative !== undefined && payloadNative !== nativeSessionId) {
     return null;
@@ -292,31 +300,71 @@ export function createUploadCommittedHumanAttestation(
     deps.on_diagnostic?.(message, error);
   }
 
+  /**
+   * Permission identity for this upload. The refreshed session is the latest
+   * server observation, not the identity this upload was authenticated under.
+   * A missing authenticated native (resident first input) and a fresh opaque
+   * instance-key alias fall back to the normal bound/refreshed identity. Any
+   * later foreign native claim uses the authenticated snapshot instead.
+   */
+  function permissionNative(input: UploadHumanCommitInput): string | null {
+    const current = input.session;
+    const authenticated = input.authenticated_session ?? current;
+    const native = authenticated.native_session_id;
+    if (native === null || native.length === 0) return current.native_session_id;
+    if (
+      authenticated.ephemeral &&
+      authenticated.instance_key !== null &&
+      native === authenticated.instance_key
+    ) {
+      const prior = deps.connection
+        .prepare<SqlRow>(
+          `SELECT 1 AS present FROM host_runtime_upload AS u
+            JOIN event_log AS e ON e.event_id = u.receipt_ref
+            JOIN session AS s ON s.session_id = e.session_id
+            WHERE u.session_id = :session_id
+              AND u.receipt_ref IS NOT NULL
+              AND u.raw_event_id != :raw_event_id
+              AND e.received_at >= :started_at
+            LIMIT 1`
+        )
+        .get({
+          session_id: authenticated.session_id,
+          raw_event_id: input.request.upload.raw_event_id,
+          started_at: authenticated.started_at
+        });
+      if (prior === undefined) return current.native_session_id;
+    }
+    return native;
+  }
+
   function resolveCandidate(input: UploadHumanCommitInput): UploadHumanCandidate | null {
-    const { session, request, result } = input;
+    const { session, result } = input;
+    const authenticated = input.authenticated_session ?? session;
+    const nativeSessionId = permissionNative(input);
     if (result.state !== "ingested" || result.receipt === null) return null;
     // Appendix H.3/L.1: only an evaluator session is a probe and never occupies
     // the interactive confirmation slot, even if its upload looks like input.
-    if (session.session_role === "evaluator") return null;
+    if (authenticated.session_role === "evaluator") return null;
     const receipt = result.receipt;
     if (receipt.duplicate) return null;
     if (
       session.state !== "ready" ||
       session.lease_expires_at <= now() ||
-      session.native_session_id === null ||
-      session.native_session_id.length === 0 ||
-      !registrationApplied(deps.connection, session.registration_hash)
+      nativeSessionId === null ||
+      nativeSessionId.length === 0 ||
+      !registrationApplied(deps.connection, authenticated.registration_hash)
     ) {
       return null;
     }
-    const upload = request.upload;
+    const upload = input.request.upload;
     if (
-      upload.adapter_id !== session.adapter_id ||
-      upload.host_id !== session.host_id ||
-      upload.mode !== session.mode ||
-      upload.config_space !== session.config_space ||
+      upload.adapter_id !== authenticated.adapter_id ||
+      upload.host_id !== authenticated.host_id ||
+      upload.mode !== authenticated.mode ||
+      upload.config_space !== authenticated.config_space ||
       (upload.native_ids.session_id !== undefined &&
-        upload.native_ids.session_id !== session.native_session_id)
+        upload.native_ids.session_id !== nativeSessionId)
     ) {
       return null;
     }
@@ -330,10 +378,10 @@ export function createUploadCommittedHumanAttestation(
           LIMIT 1`
       )
       .get({
-        registration_hash: session.registration_hash,
+        registration_hash: authenticated.registration_hash,
         raw_event_id: upload.raw_event_id,
         receipt_ref: receipt.event_id,
-        session_id: session.session_id
+        session_id: authenticated.session_id
       });
     if (uploadRow === undefined) return null;
     const event = readEvent(deps.connection, receipt.event_id);
@@ -346,20 +394,20 @@ export function createUploadCommittedHumanAttestation(
       event === null ||
       event.event_key !== receipt.event_key ||
       event.event_type !== "input.received" ||
-      event.host_id !== session.host_id ||
-      event.config_space !== session.config_space ||
+      event.host_id !== authenticated.host_id ||
+      event.config_space !== authenticated.config_space ||
       !isCandidateOrigin(event.origin, event.origin_basis)
     ) {
       return null;
     }
-    const capability = readCapabilityBinding(deps.connection, session);
+    const capability = readCapabilityBinding(deps.connection, authenticated);
     if (capability === null) return null;
-    const hostBinding = buildHostBinding(session, request, event);
+    const hostBinding = buildHostBinding(authenticated, nativeSessionId, input.request, event);
     if (hostBinding === null) return null;
     return {
-      runtime_session_id: session.session_id,
+      runtime_session_id: authenticated.session_id,
       event_identity_key: event.event_key,
-      native_session_id: session.native_session_id,
+      native_session_id: nativeSessionId,
       host_binding: hostBinding,
       binding: capability.binding,
       capability_id: capability.capability_id
@@ -376,6 +424,43 @@ export function createUploadCommittedHumanAttestation(
       return;
     }
     if (candidate === null) return;
+    // The post-upload observer must not repeat a native confirmation that the
+    // ledger already recorded for this exact event and capability binding. The
+    // durable attempt covers every real schema state (pending, confirmed,
+    // failed, expired): a failed/not-confirmed answer is a real human response
+    // and must not pop again. A missing read fails closed so it cannot be
+    // mistaken for "no attempt".
+    let priorAttempt: SqlRow | undefined;
+    try {
+      priorAttempt = deps.connection
+        .prepare<SqlRow>(
+          `SELECT 1 AS present FROM host_human_confirmation
+            WHERE binding_key = :binding_key
+              AND event_identity_key = :event_identity_key
+            LIMIT 1`
+        )
+        .get({
+          binding_key: capabilityBindingKey(candidate.binding),
+          event_identity_key: candidate.event_identity_key
+        });
+    } catch {
+      diagnostic(
+        "human_attestation.upload_attempt_read_failed",
+        makeErrorEnvelope({
+          code: "E_IO",
+          category: "storage",
+          message_key: "error.io.failed",
+          stage: "human_attestation_upload",
+          details: {
+            kind: "field",
+            path: "host_human_confirmation",
+            rule: "attempt_read"
+          }
+        })
+      );
+      return;
+    }
+    if (priorAttempt !== undefined) return;
     deps.on_candidate?.(candidate);
     const selected = candidate;
     const requestId = deps.request_id?.() ?? newId("ipc");

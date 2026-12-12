@@ -7,19 +7,28 @@
  * rejected as its own `budget_rejected` shard; it is never silently dropped.
  */
 
-import { newId, type Hash, type Result, type SourceRef } from "@evoplug/core";
+import { newId, type Hash, type Id, type Result, type SourceRef } from "@evoplug/core";
 import type { PlanLifecycleState } from "@evoplug/core/evidence";
 
 import { evdErr, evdForwarded, evdOk } from "./errors.js";
 import {
   omissionKey,
+  semanticScopeKey,
   shardKey,
   shardPlanHash,
   shardPlanKey,
   sortUtf8Strings,
   utf8Length,
 } from "./hashing.js";
-import { estimateBudgetForShard, registerShardBudgetMetrics, type ShardBudgetMetrics } from "./budget-estimator.js";
+import {
+  estimateBudgetForShard,
+  estimateSemanticBudgetForShard,
+  registerShardBudgetMetrics,
+  registerShardSemanticRequest,
+  shardBudgetMetrics,
+  type ShardBudgetMetrics,
+} from "./budget-estimator.js";
+import { backendRefOf, buildSemanticRequestBody, semanticStageDeadline } from "./judge-binding.js";
 import { buildShardManifests } from "./manifest-builder.js";
 import type {
   BudgetEstimate,
@@ -429,6 +438,11 @@ export function planShardsForPlan(
   // `plan.plan_state` escape hatch, and an unset value means the plan being
   // planned is the current one.
   const lifecycle = planLifecycle === undefined ? (plan.plan_state ?? "active") : planLifecycle;
+  const capability =
+    input.service_profile.schema_version === "rsi.semantic_backend_capability/1"
+      ? input.service_profile
+      : null;
+  const capabilityProfile = capability !== null;
 
   const requiredQuestions = plan.questions.filter((question) => question.required_for_issue);
   const optionalQuestions = plan.questions.filter((question) => !question.required_for_issue);
@@ -515,31 +529,35 @@ export function planShardsForPlan(
       status: "budget_rejected",
     });
     shardBudgetRegister(built.shard, built.metrics);
-    const estimate = estimateBudgetForShard(
-      {
-        schema_version: "rsi.budget_input/1",
-        plan_id: input.plan_id,
-        plan_hash: input.plan_hash,
-        pack_key: input.pack_key,
-        shards: [built.shard],
-        service_profile: input.service_profile,
-        limits: input.limits,
-        counting_method_version: input.pack.counting_method_version,
-      },
-      built.shard,
-      built.metrics,
-      now
-    );
-    if (!estimate.ok) {
-      return estimate;
-    }
-    built.shard.budget_estimate_id = estimate.value.estimate_id;
-    built.shard.omission_ids = [omission.omission_id];
-    if (estimate.value.verdict === "exceeds_question" || estimate.value.verdict === "exceeds_request") {
-      built.shard.reason_codes = ["E_EVIDENCE_EXCEEDS_BUDGET"];
+    if (!capabilityProfile) {
+      const estimate = estimateBudgetForShard(
+        {
+          schema_version: "rsi.budget_input/1",
+          plan_id: input.plan_id,
+          plan_hash: input.plan_hash,
+          pack_key: input.pack_key,
+          shards: [built.shard],
+          service_profile: input.service_profile,
+          limits: input.limits,
+          counting_method_version: input.pack.counting_method_version,
+        },
+        built.shard,
+        built.metrics,
+        now
+      );
+      if (!estimate.ok) {
+        return estimate;
+      }
+      built.shard.budget_estimate_id = estimate.value.estimate_id;
+      built.shard.omission_ids = [omission.omission_id];
+      if (estimate.value.verdict === "exceeds_question" || estimate.value.verdict === "exceeds_request") {
+        built.shard.reason_codes = ["E_EVIDENCE_EXCEEDS_BUDGET"];
+      }
+      estimates.push(estimate.value);
+    } else {
+      built.shard.omission_ids = [omission.omission_id];
     }
     shards.push(built.shard);
-    estimates.push(estimate.value);
   }
 
   for (const bin of bins) {
@@ -554,33 +572,37 @@ export function planShardsForPlan(
       status: "planned",
     });
     shardBudgetRegister(built.shard, built.metrics);
-    const estimate = estimateBudgetForShard(
-      {
-        schema_version: "rsi.budget_input/1",
-        plan_id: input.plan_id,
-        plan_hash: input.plan_hash,
-        pack_key: input.pack_key,
-        shards: [built.shard],
-        service_profile: input.service_profile,
-        limits: input.limits,
-        counting_method_version: input.pack.counting_method_version,
-      },
-      built.shard,
-      built.metrics,
-      now
-    );
-    if (!estimate.ok) {
-      return estimate;
-    }
-    built.shard.budget_estimate_id = estimate.value.estimate_id;
-    built.shard.omission_ids = binOmissions.map((omission) => omission.omission_id);
-    if (estimate.value.verdict !== "fits") {
-      built.shard.status = "budget_rejected";
-      built.shard.reason_codes = ["E_EVIDENCE_EXCEEDS_BUDGET"];
-      omissions.push(blockingOmissionFor(input, bin.questions[0] as PlannedQuestion, bin.units));
+    if (!capabilityProfile) {
+      const estimate = estimateBudgetForShard(
+        {
+          schema_version: "rsi.budget_input/1",
+          plan_id: input.plan_id,
+          plan_hash: input.plan_hash,
+          pack_key: input.pack_key,
+          shards: [built.shard],
+          service_profile: input.service_profile,
+          limits: input.limits,
+          counting_method_version: input.pack.counting_method_version,
+        },
+        built.shard,
+        built.metrics,
+        now
+      );
+      if (!estimate.ok) {
+        return estimate;
+      }
+      built.shard.budget_estimate_id = estimate.value.estimate_id;
+      built.shard.omission_ids = binOmissions.map((omission) => omission.omission_id);
+      if (estimate.value.verdict !== "fits") {
+        built.shard.status = "budget_rejected";
+        built.shard.reason_codes = ["E_EVIDENCE_EXCEEDS_BUDGET"];
+        omissions.push(blockingOmissionFor(input, bin.questions[0] as PlannedQuestion, bin.units));
+      }
+      estimates.push(estimate.value);
+    } else {
+      built.shard.omission_ids = binOmissions.map((omission) => omission.omission_id);
     }
     shards.push(built.shard);
-    estimates.push(estimate.value);
   }
 
   omissions.push(...omittedOptional);
@@ -673,6 +695,82 @@ export function planShardsForPlan(
       ];
     }
   }
+  const shardPlanId = newId("splan", now);
+  if (capability !== null) {
+    const deadline = semanticStageDeadline(input.limits);
+    if (!deadline.ok) {
+      return evdErr("E_EVIDENCE_LIMITS_UNKNOWN", { field: "deadline_ms" });
+    }
+    const backend = backendRefOf(capability, semanticScopeKey(capability.scope));
+    for (const shard of shards) {
+      if (shard.status !== "planned" && shard.status !== "bound") continue;
+      const manifest = manifests.find((entry) => entry.shard_id === shard.shard_id);
+      if (manifest === undefined) continue;
+      const state = judgeStates.get(shard.shard_id);
+      if (state === undefined) {
+        return evdErr("E_PROJECTION_VIEW_MISSING", {
+          question_key: shard.question_keys[0] ?? "",
+          view_id: "judge_state",
+        });
+      }
+      const metrics = shardBudgetMetrics(shard);
+      if (metrics === undefined) {
+        return evdErr("E_EVIDENCE_LIMITS_UNKNOWN", { field: "state_tokens" });
+      }
+      const body = buildSemanticRequestBody({
+        plan,
+        shard,
+        pack: input.pack,
+        manifest,
+        state,
+        capability,
+        backend,
+        deadline_ms: deadline.value,
+        units: input.closure.units,
+        adapter_request: null,
+        created_at: now,
+      });
+      if (!body.ok) return body;
+      if (!registerShardSemanticRequest(shard, body.value.request)) {
+        return evdErr("E_EVIDENCE_LIMITS_UNKNOWN", { field: "semantic_request" });
+      }
+      const registered = shardBudgetMetrics(shard);
+      if (registered === undefined) {
+        return evdErr("E_EVIDENCE_LIMITS_UNKNOWN", { field: "semantic_request" });
+      }
+      const estimate = estimateSemanticBudgetForShard({
+        shard,
+        capability,
+        metrics: registered,
+        shard_plan_id: shardPlanId,
+        now,
+      });
+      if (!estimate.ok) return estimate;
+      shard.budget_estimate_id = estimate.value.estimate_id;
+      estimates.push(estimate.value);
+      if (estimate.value.verdict !== "fits") {
+        shard.status = "budget_rejected";
+        shard.reason_codes = [
+          ...new Set([...shard.reason_codes, "E_EVIDENCE_EXCEEDS_BUDGET"]),
+        ];
+        shard.state_hash = null;
+        const manifestIndex = manifests.findIndex(
+          (entry) => entry.shard_id === shard.shard_id
+        );
+        if (manifestIndex >= 0) manifests.splice(manifestIndex, 1);
+        judgeStates.delete(shard.shard_id);
+        const firstQuestion = plan.questions.find((question) =>
+          shard.question_keys.includes(question.question_key)
+        );
+        if (firstQuestion !== undefined) {
+          const units = input.closure.units.filter((unit) =>
+            shard.unit_keys.includes(unit.unit_key)
+          );
+          omissions.push(blockingOmissionFor(input, firstQuestion, units));
+        }
+      }
+    }
+  }
   const shardOrder = shards.map((shard) => shard.shard_id);
   const shardKeys = sortUtf8Strings(shards.map((shard) => shard.shard_key));
   const omissionKeys = sortUtf8Strings(omissions.map((omission) => omission.omission_key));
@@ -696,15 +794,18 @@ export function planShardsForPlan(
     shard_keys: shardKeys,
     omission_keys: omissionKeys,
   });
-  const shardPlanId = newId("splan", now);
   for (const omission of omissions) {
     omission.shard_plan_id = shardPlanId;
   }
   const planState = computePlanState(shards);
-  const serviceProfileId =
-    input.service_profile.schema_version === "rsi.jev_service_profile/1"
-      ? input.service_profile.profile_id
-      : newId("svcp", now);
+  let serviceProfileId: Id;
+  if (input.service_profile.schema_version === "rsi.jev_service_profile/1") {
+    serviceProfileId = input.service_profile.profile_id;
+  } else if (input.service_profile_id !== undefined) {
+    serviceProfileId = input.service_profile_id;
+  } else {
+    return evdErr("E_SERVICE_PROFILE_UNKNOWN", { profile_key: profileKey });
+  }
   const shardPlan: ShardPlan = {
     schema_version: "rsi.shard_plan/1",
     shard_plan_id: shardPlanId,

@@ -15,8 +15,8 @@ import { fieldError } from "./errors.js";
 import {
   DEFAULT_DISPATCH_MODE,
   isConfiguredFeatureFlag,
+  resolveConfiguredFeatures,
   resolveDispatchMode,
-  resolveFeatures,
   type ConfiguredFeatureFlag,
   type DispatchMode,
   type ResolvedFeatures
@@ -1059,7 +1059,7 @@ const DEFAULT_PROBE_ON_ATTACH = true;
  * inert unless `runtime_probe` is enabled too.
  */
 export function resolveFeatureConfig(config: EvoplugConfig): ResolvedFeatureConfig {
-  const features = resolveFeatures(config.features ?? []);
+  const features = resolveConfiguredFeatures(config.features);
   const shortCircuit = config.dispatch?.short_circuit ?? false;
   const mode = config.dispatch?.mode ?? DEFAULT_DISPATCH_MODE;
   return {
@@ -1079,4 +1079,16 @@ export function resolveFeatureConfig(config: EvoplugConfig): ResolvedFeatureConf
     probe: { on_attach: config.probe?.on_attach ?? DEFAULT_PROBE_ON_ATTACH },
     config: { auto_tune_fields: config.config?.auto_tune_fields ?? [] }
   };
+}
+
+/**
+ * Whether an attach may run the automatic generation probe.
+ *
+ * This is the one gate shared by the local attach controller and the serving
+ * kernel. `skip_probe` is the caller's one-shot opt-out; it can only narrow
+ * the current configuration and never turns a disabled probe back on.
+ */
+export function shouldProbeOnAttach(config: EvoplugConfig, skip_probe: boolean): boolean {
+  const resolved = resolveFeatureConfig(config);
+  return resolved.features.runtime_probe && resolved.probe.on_attach && !skip_probe;
 }

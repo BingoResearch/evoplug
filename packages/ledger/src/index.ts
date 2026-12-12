@@ -38,6 +38,9 @@ export type {
 } from "./domain/requirements.js";
 
 export type {
+  ApplyArtifactChangeRequest,
+  ArtifactChangeCause,
+  ArtifactVersionObservation,
   FactListQuery,
   FactReadPort,
   FactVerificationEffect,
@@ -45,6 +48,7 @@ export type {
   FactVerificationRecordedPayloadV1,
   FactVerificationRecordedPayloadV2,
   FactVerificationStatus,
+  StaleCoverageGapReason,
   StateFactDraft,
   StateFactKind,
   StateFactView,
@@ -311,6 +315,10 @@ export {
   validateSourceIds,
   validateVerifyFactRequest,
 } from "./facts/verify.js";
+export {
+  validateFactVerificationCommit,
+  type FactVerificationCommitImages,
+} from "./facts/verify-commit.js";
 export type {
   ExistingVerification,
   VerificationIdempotencyDecision,
@@ -328,6 +336,14 @@ export {
   sortVerifiers,
   verifierVisibleAt,
 } from "./facts/aggregate.js";
+export { planFactStaleness } from "./facts/staleness.js";
+export type {
+  ArtifactChangeCommitResult,
+  StaleCoverageGap,
+  StaleFactPlan,
+  StaleFactPlanningInput,
+  StaleFactTransition,
+} from "./facts/staleness.js";
 
 export { buildFeedbackRecord, FEEDBACK_KINDS, FEEDBACK_STATUSES } from "./feedback/record.js";
 export type { FeedbackBuildContext, FeedbackPlan } from "./feedback/record.js";

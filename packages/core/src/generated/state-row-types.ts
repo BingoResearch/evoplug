@@ -117,6 +117,7 @@ export interface StateFactRow {
   readonly stale_reason: string | null;
   readonly content_hash: string;
   readonly row_version: number;
+  readonly stale_trigger_event_id?: string | null;
 }
 
 export interface FactVerificationRow {

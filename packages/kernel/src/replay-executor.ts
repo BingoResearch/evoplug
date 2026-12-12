@@ -83,6 +83,7 @@ import {
   createTransactionRunner,
   expectedCommitRecords,
   insertCommitRecord,
+  journalFramePayloadHash,
   receiptRelativePath,
   recordFrameDurability,
   storageDetails,
@@ -735,6 +736,9 @@ function projectFrames(
         member_count: frame.receipt.member_count,
         trusted_prefix_end: frame.receipt.file_offset + frame.receipt.frame_bytes,
         updated_at: committedAt,
+        frame_offset: frame.receipt.file_offset,
+        frame_bytes: frame.receipt.frame_bytes,
+        frame_payload_hash: journalFramePayloadHash(frame.payload),
       });
       const records = expectedCommitRecords({
         journal_id: frame.receipt.journal_id,

@@ -56,11 +56,14 @@ function managedBlockDigest(selector: string, content: Uint8Array): Hash {
 }
 
 /**
- * Content-rule limits from `content-rules/1`. The skill description is the
- * host selection surface; the body is the markdown the agent loads.
+ * Content-rule limits from `content-rules/2`, the version the generation chain
+ * currently emits. The skill description is the host selection surface; the
+ * body is the markdown the agent loads. The description cap is unchanged from
+ * `content-rules/1`; the body ceiling tracks the current target band.
  */
 export const SKILL_DESCRIPTION_MAX_CHARS = 1_024 as const;
-export const SKILL_BODY_MAX_CHARS = 9_200 as const;
+/** UTF-8 byte ceiling on `diff_text`; the field name keeps the historical `CHARS` spelling. */
+export const SKILL_BODY_MAX_CHARS = 13_511 as const;
 
 /**
  * Credential-shaped text that a proposal may never carry. The set mirrors the
@@ -1069,7 +1072,7 @@ export function skillContentLimitFailure(input: {
     return {
       code: "E_PROPOSAL_DIFF_TOO_LARGE",
       path: "diff_text",
-      rule: "max_9200_chars"
+      rule: "max_13511_chars"
     };
   }
   return null;

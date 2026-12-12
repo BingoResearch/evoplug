@@ -12,6 +12,7 @@ import type { SourceRef } from "../source-ref.js";
 import type { VersionBinding } from "../version-binding.js";
 import { newId } from "../ids.js";
 import { compareUtf8, sortUtf8 } from "../canonical.js";
+import { acceptanceSourceId, acceptanceSlots } from "./acceptance_slots.js";
 import {
   MAX_EXCERPT_BYTES,
   MAX_PLAN_SOURCES,
@@ -650,12 +651,9 @@ function resolveSpec(
               ? [requirement.statement_ref, ...requirement.source_refs]
               : [acceptance.source_ref]
           ).slice(0, MAX_SOURCE_REFS);
-          const distinct = acceptance.count > 1;
           candidates.push({
             source: {
-              source_id: distinct
-                ? `requirement:${requirementId}#a${String(acceptance.index)}`
-                : `requirement:${requirementId}`,
+              source_id: acceptanceSourceId(requirementId, acceptance.index, acceptance.count),
               kind: "requirement",
               source_refs: refs,
               content_hash: hashSourceRefs(snapshot, refs),
@@ -959,32 +957,6 @@ interface QuestionSeed {
   };
 }
 
-function acceptanceItemsOf(
-  requirement: RequirementView
-): Array<{ criterion: string; source_ref: SourceRef | null }> {
-  const acceptance: unknown = requirement.acceptance;
-  if (Array.isArray(acceptance)) {
-    return acceptance.map((entry) => {
-      const item = entry as { text?: unknown; criterion?: unknown; source_ref?: unknown };
-      const criterion =
-        typeof item.text === "string"
-          ? item.text
-          : typeof item.criterion === "string"
-            ? item.criterion
-            : requirement.requirement_id;
-      const sourceRef = typeof item.source_ref === "string" ? (item.source_ref as SourceRef) : null;
-      return { criterion, source_ref: sourceRef };
-    });
-  }
-  const single = acceptance as { criterion?: unknown; acceptance_ref_id?: unknown };
-  return [
-    {
-      criterion: typeof single.criterion === "string" ? single.criterion : requirement.requirement_id,
-      source_ref: typeof single.acceptance_ref_id === "string" ? (single.acceptance_ref_id as SourceRef) : null
-    }
-  ];
-}
-
 function seedsFor(context: PlanBuildContext): QuestionSeed[] {
   const requirements = sortedUnique(context.issue.requirement_ids);
   switch (context.template.cardinality) {
@@ -1003,38 +975,21 @@ function seedsFor(context: PlanBuildContext): QuestionSeed[] {
       if (requirements.length === 0) {
         throw new QpDomainError(qpFailure("E_REQUIRED_SOURCE_MISSING", "plan", { role: "acceptance_criterion" }));
       }
-      const byId = new Map(
-        context.snapshot
-          .listRequirements({ binding: context.issue.binding, watermark: context.binding.watermark })
-          .map((requirement) => [requirement.requirement_id, requirement])
-      );
-      const seeds: Array<{
-        requirement_id: string;
-        index: number;
-        item: { criterion: string; source_ref: SourceRef | null; index: number; count: number };
-      }> = [];
-      for (const requirementId of requirements) {
-        const requirement = byId.get(requirementId);
-        const items =
-          requirement === undefined
-            ? [{ criterion: requirementId, source_ref: null }]
-            : acceptanceItemsOf(requirement);
-        items.forEach((item, index) => {
-          seeds.push({
-            requirement_id: requirementId,
-            index,
-            item: { ...item, index, count: items.length }
-          });
-        });
-      }
-      seeds.sort((left, right) => {
-        const byRequirement = compareUtf8(left.requirement_id, right.requirement_id);
-        return byRequirement !== 0 ? byRequirement : left.index - right.index;
-      });
-      return seeds.map((entry, index) => ({
-        slot: String(index).padStart(2, "0"),
+      return acceptanceSlots({
+        requirement_ids: requirements,
+        requirements: context.snapshot.listRequirements({
+          binding: context.issue.binding,
+          watermark: context.binding.watermark
+        })
+      }).map((entry) => ({
+        slot: entry.slot,
         requirement_ids: [entry.requirement_id],
-        acceptance: entry.item
+        acceptance: {
+          criterion: entry.criterion,
+          source_ref: entry.source_ref,
+          index: entry.acceptance_index,
+          count: entry.acceptance_count
+        }
       }));
     }
     case "per_experience_candidate":

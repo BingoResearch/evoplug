@@ -579,6 +579,61 @@ function readBranchContext(
   });
 }
 
+/**
+ * Snapshot of the active requirements on one branch, used by resume audit.
+ * A resume keeps the original task/branch, so active requirements continue to
+ * apply after the host reconnects or compacts; a new session (fork) uses the
+ * fork's own inherited subset.
+ */
+export function buildResumeRequirementSnapshot(
+  connection: SqliteConnection,
+  branch_id: string
+): Result<Hash, ErrorEnvelope> {
+  let rows: SqlRow[];
+  try {
+    rows = connection
+      .prepare<SqlRow>(
+        `SELECT requirement_id, revision, status, statement_ref, statement_text_hash,
+                scope_json, acceptance_json
+           FROM requirement_current
+          WHERE branch_id = :branch_id AND status = 'active'
+          ORDER BY requirement_id`
+      )
+      .all({ branch_id });
+  } catch {
+    return fail(internalError("kernel.identity_resume_requirement_snapshot"));
+  }
+  const inherited: unknown[] = [];
+  const activeIds: string[] = [];
+  for (const row of rows) {
+    let scope: unknown;
+    let acceptance: unknown;
+    try {
+      scope = JSON.parse(String(row["scope_json"]));
+      acceptance = JSON.parse(String(row["acceptance_json"]));
+    } catch {
+      return fail(internalError("kernel.identity_resume_requirement_snapshot"));
+    }
+    const id = String(row["requirement_id"]);
+    activeIds.push(id);
+    inherited.push({
+      requirement_id: id,
+      revision: Number(row["revision"]),
+      status: String(row["status"]),
+      statement_ref: String(row["statement_ref"]),
+      statement_text_hash: String(row["statement_text_hash"]),
+      scope,
+      acceptance
+    });
+  }
+  const encoded = jsonValueOf(
+    { inherited_requirements: inherited, active_requirement_ids: activeIds },
+    "kernel.identity_resume_requirement_snapshot_encode"
+  );
+  if (!encoded.ok) return fail(encoded.error);
+  return ok(canonicalHash(encoded.value));
+}
+
 function readReceiptSeq(connection: SqliteConnection): number {
   const row = oneRow(connection, "SELECT value FROM schema_meta WHERE key = 'receipt_seq'");
   if (row === null) {
@@ -1576,10 +1631,15 @@ export function createIdentityResumeHandler(
           payload_hash: payloadHash
         };
 
-        // Resume reads no requirement rows; the canonical empty view is the
-        // honest snapshot rather than branch metadata mislabelled as a
-        // requirement snapshot.
-        const requirementSnapshot = canonicalHash([]);
+        // Resume keeps the original task/branch; active requirements continue
+        // to apply and must participate in validation after reconnect or
+        // compaction. Only a new session (fork) inherits a subset.
+        const requirementSnapshotResult = buildResumeRequirementSnapshot(
+          deps.connection,
+          branchContext.value.branch_id
+        );
+        if (!requirementSnapshotResult.ok) return requirementSnapshotResult;
+        const requirementSnapshot = requirementSnapshotResult.value;
 
         const decision = buildDecisionAudit({
           binding,

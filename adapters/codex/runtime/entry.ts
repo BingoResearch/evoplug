@@ -14,16 +14,19 @@ import type { JsonValue } from "@evoplug/core";
 
 import {
   detectInteractiveHostSession,
+  deliveryNotifyUser,
   handleHumanConfirmationCall,
   handleRuntimeCall,
+  isGenerationChild,
   loadHostRuntimeConfig,
+  runEvoplugCommandArgv,
   runMcpConfirmServer,
   startHostRuntime,
   type HostRuntime,
   type RuntimeCall
 } from "@evoplug/host-runtime";
 
-import { CODEX_CONFIRM_SPEC, CODEX_MCP_CONFIRM_FLAG, ensureConfirmProfile } from "./confirm.js";
+import { CODEX_COMMAND_FLAG, CODEX_CONFIRM_SPEC, CODEX_MCP_CONFIRM_FLAG, ensureConfirmProfile } from "./confirm.js";
 import { claimHookOccurrence, deriveHookEventId } from "../src/hook-identity.js";
 
 function artifactPaths(metaUrl: string): { root: string; config: string } {
@@ -42,6 +45,10 @@ async function readStdin(): Promise<string> {
 }
 
 async function main(): Promise<void> {
+  if (isGenerationChild()) {
+    process.stdout.write(JSON.stringify({}) + "\n");
+    return;
+  }
   const paths = artifactPaths(import.meta.url);
   // The host also launches this same bundle as its stdio MCP confirmation
   // server (appendix K.2). That mode owns stdin for JSON-RPC, so it must run
@@ -57,6 +64,19 @@ async function main(): Promise<void> {
         output: process.stdout
       });
     }
+    return;
+  }
+  const commandIndex = process.argv.indexOf(CODEX_COMMAND_FLAG);
+  if (commandIndex >= 0) {
+    // Keep the host-provided argv boundaries: the command path validates a
+    // closed grammar, so joining the tail and re-splitting it would let one
+    // quoted id or an extra flag change meaning.
+    const argv = process.argv.slice(commandIndex + 1);
+    const loaded = await loadHostRuntimeConfig(paths.config);
+    const text = loaded.ok
+      ? await runEvoplugCommandArgv(argv, loaded.config)
+      : "EvoPlug: runtime config unavailable.";
+    process.stdout.write(`${text}\n`);
     return;
   }
   const raw = await readStdin();
@@ -103,6 +123,7 @@ async function main(): Promise<void> {
       artifact_root: root,
       registration_hash: loaded.config.registration_hash,
       host_version: loaded.config.host_version ?? process.env["EVOPLUG_HOST_VERSION"] ?? "unknown",
+      interactive: detectInteractiveHostSession("codex"),
       // Appendix L.1: one-shot hook process, real host session.
       ephemeral: true,
       session_role: "host_session",
@@ -198,6 +219,21 @@ async function main(): Promise<void> {
   const polled = await runtime.pollOnce(eventName, boundaryKey);
   const call = polled.call;
   if (call !== null && call.kind === "deliver") {
+    // Only `UserPromptSubmit` carries the reminder. A `Stop` hook's
+    // `decision:"block"` forces another turn, and the other events are not the
+    // prompt boundary; decline them so the next UserPromptSubmit delivers the
+    // text as `hookSpecificOutput.additionalContext`.
+    if (eventName !== "UserPromptSubmit") {
+      await runtime.reportResult(call.call_id, {
+        kind: "deliver",
+        state: "not_injected",
+        reason: "not_injected"
+      });
+      process.stdout.write(JSON.stringify({}) + "\n");
+      await pendingCall;
+      runtime.close();
+      return;
+    }
     await runtime.reportResult(call.call_id, {
       kind: "deliver",
       state: "completed",
@@ -209,12 +245,14 @@ async function main(): Promise<void> {
         completed_at: Date.now()
       }
     });
+    const notifyUser = deliveryNotifyUser(call);
     process.stdout.write(
-      JSON.stringify(
-        eventName === "Stop"
-          ? { decision: "block", reason: call.content.text }
-          : { hookSpecificOutput: { hookEventName: eventName, additionalContext: call.content.text } }
-      ) + "\n"
+      JSON.stringify({
+        hookSpecificOutput: { hookEventName: eventName, additionalContext: call.content.text },
+        // Codex hook output accepts `systemMessage`; it is the user-facing
+        // channel. The injected text stays in `additionalContext`.
+        ...(notifyUser === null ? {} : { systemMessage: notifyUser })
+      }) + "\n"
     );
   } else {
     process.stdout.write(JSON.stringify({}) + "\n");

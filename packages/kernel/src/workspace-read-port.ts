@@ -53,7 +53,8 @@ import type {
   ErrorDetails,
   ErrorEnvelope,
   Hash,
-  Result
+  Result,
+  RootIdentityPin
 } from "@evoplug/core";
 import { err, hashBytes, makeErrorEnvelope, ok } from "@evoplug/core";
 import type { SqliteConnection } from "@evoplug/storage";
@@ -78,6 +79,12 @@ export interface WorkspaceReadRoot {
    * logged or echoed in an error.
    */
   readonly path: string;
+  /**
+   * Live root identity registered by the HOST activation flow. Production
+   * roots built from the root registry always carry it; older manual callers
+   * may omit it and keep the path-only behavior.
+   */
+  readonly identity_pin?: RootIdentityPin;
 }
 
 interface WorkspaceReadPortDeps {
@@ -119,7 +126,7 @@ interface WorkspaceReadRange {
   readonly end: number;
 }
 
-interface WorkspaceReadInput extends WorkspaceCallOptions {
+export interface WorkspaceReadInput extends WorkspaceCallOptions {
   readonly path: string;
   readonly root_id?: string;
   readonly range?: WorkspaceReadRange;
@@ -162,7 +169,7 @@ interface WorkspaceListResult {
 
 type WorkspaceContentEncoding = "utf8" | "binary" | "invalid_utf8";
 
-interface WorkspaceReadResult {
+export interface WorkspaceReadResult {
   readonly root_id: string;
   readonly path_rel: string;
   /** Full file length, not the length of the returned range. */
@@ -193,6 +200,25 @@ export interface WorkspaceReadPort {
   list(input: WorkspaceListInput): Promise<Result<WorkspaceListResult, ErrorEnvelope>>;
   read(input: WorkspaceReadInput): Promise<Result<WorkspaceReadResult, ErrorEnvelope>>;
   stat(input: WorkspaceStatInput): Promise<Result<WorkspaceStatResult, ErrorEnvelope>>;
+}
+
+/** A read plus the synchronous guard that revalidates it. */
+export interface WorkspaceObservedValue {
+  readonly value: WorkspaceReadResult;
+  /**
+   * Re-checks the observed path, identity, version, root identity and the
+   * original deadline/signal. It never extends the call's budget.
+   */
+  checkSync(): Result<void, ErrorEnvelope>;
+}
+
+/**
+ * Concrete kernel port. `readObserved` shares the synchronous read kernel with
+ * `read`; observation additionally requires an approved live root pin and
+ * returns a guard that can be re-run after the value crosses a boundary.
+ */
+export interface KernelWorkspaceReadPort extends WorkspaceReadPort {
+  readObserved(input: WorkspaceReadInput): Promise<Result<WorkspaceObservedValue, ErrorEnvelope>>;
 }
 
 type WorkspaceFailureCode =
@@ -359,6 +385,7 @@ interface ResolvedRoot {
   readonly root_id: string;
   readonly path: string;
   readonly stats: BigIntStats;
+  readonly identity_pin: RootIdentityPin | null;
 }
 
 interface Candidate {
@@ -372,6 +399,38 @@ interface TargetStat {
   readonly path_rel: string;
   readonly absolute: string;
   readonly stats: BigIntStats;
+}
+
+function rootPinMatches(
+  pin: RootIdentityPin,
+  rootId: string,
+  stats: BigIntStats
+): boolean {
+  return (
+    pin.schema_version === "rsi.root_identity/1" &&
+    pin.root_id === rootId &&
+    pin.identity_kind === (process.platform === "win32" ? "file_id" : "dev_inode") &&
+    pin.device_id === stats.dev.toString() &&
+    pin.file_id === stats.ino.toString()
+  );
+}
+
+function rootIdentityUnchanged(root: ResolvedRoot): boolean {
+  let stats: BigIntStats;
+  try {
+    stats = lstatSync(root.path, { bigint: true });
+  } catch {
+    return false;
+  }
+  if (!stats.isDirectory() || stats.isSymbolicLink()) return false;
+  if (!sameIdentity(root.stats, stats) || !sameVersion(root.stats, stats)) return false;
+  try {
+    if (realpathSync(root.path) !== root.path) return false;
+  } catch {
+    return false;
+  }
+  if (root.identity_pin === null) return true;
+  return rootPinMatches(root.identity_pin, root.root_id, stats);
 }
 
 function inspectRoot(root: WorkspaceReadRoot): ResolvedRoot | null {
@@ -400,7 +459,11 @@ function inspectRoot(root: WorkspaceReadRoot): ResolvedRoot | null {
   if (real !== root.path) {
     return null;
   }
-  return { root_id: root.root_id, path: root.path, stats };
+  const identityPin = root.identity_pin ?? null;
+  if (identityPin !== null && !rootPinMatches(identityPin, root.root_id, stats)) {
+    return null;
+  }
+  return { root_id: root.root_id, path: root.path, stats, identity_pin: identityPin };
 }
 
 function usableRoots(deps: WorkspaceReadPortDeps): readonly ResolvedRoot[] {
@@ -587,6 +650,63 @@ function changed(): Result<never, ErrorEnvelope> {
   return workspaceFailure("E_WORKSPACE_CHANGED", "identity_changed", CHANGED_DETAILS);
 }
 
+/**
+ * Opens the target read-only with `O_NOFOLLOW`. Shared by the read kernel and
+ * the observation guard so both fail with the same symlink/open taxonomy.
+ */
+function openReadOnlyNoFollow(absolute: string): Result<number, ErrorEnvelope> {
+  const noFollow = typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0;
+  try {
+    return ok(openSync(absolute, fsConstants.O_RDONLY | noFollow));
+  } catch (error) {
+    const code = (error as { readonly code?: unknown }).code;
+    if (code === "ELOOP" || code === "EMLINK") {
+      return fieldFailure("E_WORKSPACE_READ_DENIED", "symlink_component");
+    }
+    if (code === "ENOENT") {
+      return fieldFailure("E_SOURCE_NOT_FOUND", "not_found");
+    }
+    return fieldFailure("E_WORKSPACE_READ_DENIED", "open_failed");
+  }
+}
+
+/**
+ * Final path/root safety tail shared by the read kernel and the observation
+ * guard: re-lstat the path, require the same identity and version, reject a
+ * symlink or non-file, require the canonical path, and require the root's
+ * identity/version pin to be unchanged.
+ */
+function verifyFinalTarget(
+  target: TargetStat,
+  expected: BigIntStats
+): Result<void, ErrorEnvelope> {
+  let onPath: BigIntStats;
+  try {
+    onPath = lstatSync(target.absolute, { bigint: true });
+  } catch {
+    return changed();
+  }
+  if (
+    !sameIdentity(expected, onPath) ||
+    !sameVersion(expected, onPath) ||
+    !onPath.isFile() ||
+    onPath.isSymbolicLink()
+  ) {
+    return changed();
+  }
+  try {
+    if (realpathSync(target.absolute) !== target.absolute) {
+      return changed();
+    }
+  } catch {
+    return changed();
+  }
+  if (!rootIdentityUnchanged(target.root)) {
+    return changed();
+  }
+  return ok(undefined);
+}
+
 /* ------------------------------------------------------------------ */
 /* Binary detection                                                   */
 /* ------------------------------------------------------------------ */
@@ -662,15 +782,17 @@ function makeClock(
   options: WorkspaceCallOptions
 ): ClockView {
   const monotonic = deps.monotonic ?? ((): number => performance.now());
-  const deadline =
+  const requested =
     options.deadline_ms !== undefined && Number.isSafeInteger(options.deadline_ms) && options.deadline_ms > 0
       ? options.deadline_ms
       : DEFAULT_CALL_DEADLINE_MS;
+  // The hard ceiling is the contract; a caller may shorten it, never raise it.
+  const deadline = Math.min(requested, DEFAULT_CALL_DEADLINE_MS);
   return { started: monotonic(), deadline, signal: options.signal };
 }
 
 /** Builds the read-only workspace port over the HOST-approved roots. */
-export function createWorkspaceReadPort(deps: WorkspaceReadPortDeps): WorkspaceReadPort {
+export function createWorkspaceReadPort(deps: WorkspaceReadPortDeps): KernelWorkspaceReadPort {
   const monotonic = deps.monotonic ?? ((): number => performance.now());
 
   async function list(input: WorkspaceListInput): Promise<Result<WorkspaceListResult, ErrorEnvelope>> {
@@ -752,8 +874,19 @@ export function createWorkspaceReadPort(deps: WorkspaceReadPortDeps): WorkspaceR
     });
   }
 
-  async function readFile(input: WorkspaceReadInput): Promise<Result<WorkspaceReadResult, ErrorEnvelope>> {
-    const clock = makeClock(deps, input);
+  interface ReadCore {
+    readonly value: WorkspaceReadResult;
+    readonly target: TargetStat;
+    readonly observed: BigIntStats;
+    readonly clock: ClockView;
+    readonly input: WorkspaceReadInput;
+  }
+
+  function readCore(
+    clock: ClockView,
+    input: WorkspaceReadInput,
+    requirePin: boolean
+  ): Result<ReadCore, ErrorEnvelope> {
     const guarded = readGuard(clock, monotonic);
     if (!guarded.ok) {
       return guarded;
@@ -761,6 +894,11 @@ export function createWorkspaceReadPort(deps: WorkspaceReadPortDeps): WorkspaceR
     const candidate = inspectTargetByPath(deps, { path: input.path, root_id: input.root_id });
     if (!candidate.ok) {
       return candidate;
+    }
+    if (requirePin && candidate.value.root.identity_pin === null) {
+      // Observation consumes the live root pin. Legacy `read` keeps its
+      // original path-only permission.
+      return fieldFailure("E_WORKSPACE_READ_DENIED", "root_identity_pin_missing");
     }
     if (!candidate.value.stats.isFile()) {
       return fieldFailure("E_WORKSPACE_READ_DENIED", "not_a_file");
@@ -793,20 +931,11 @@ export function createWorkspaceReadPort(deps: WorkspaceReadPortDeps): WorkspaceR
       range = { start: 0, end: fullLength };
     }
 
-    const noFollow = typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0;
-    let fd: number;
-    try {
-      fd = openSync(candidate.value.absolute, fsConstants.O_RDONLY | noFollow);
-    } catch (error) {
-      const code = (error as { readonly code?: unknown }).code;
-      if (code === "ELOOP" || code === "EMLINK") {
-        return fieldFailure("E_WORKSPACE_READ_DENIED", "symlink_component");
-      }
-      if (code === "ENOENT") {
-        return fieldFailure("E_SOURCE_NOT_FOUND", "not_found");
-      }
-      return fieldFailure("E_WORKSPACE_READ_DENIED", "open_failed");
+    const openedFd = openReadOnlyNoFollow(candidate.value.absolute);
+    if (!openedFd.ok) {
+      return openedFd;
     }
+    const fd = openedFd.value;
 
     try {
       const opened = fstatSync(fd, { bigint: true });
@@ -842,29 +971,21 @@ export function createWorkspaceReadPort(deps: WorkspaceReadPortDeps): WorkspaceR
       }
 
       const after = fstatSync(fd, { bigint: true });
-      if (!sameIdentity(opened, after) || !sameVersion(opened, after) || Number(after.size) !== openedLength) {
+      if (
+        !sameIdentity(opened, after) ||
+        !sameVersion(opened, after) ||
+        Number(after.size) !== openedLength
+      ) {
         return changed();
       }
-      let onPath: BigIntStats;
-      try {
-        onPath = lstatSync(candidate.value.absolute, { bigint: true });
-      } catch {
-        return changed();
-      }
-      if (!sameIdentity(after, onPath) || onPath.isSymbolicLink()) {
-        return changed();
-      }
-      try {
-        if (realpathSync(candidate.value.absolute) !== candidate.value.absolute) {
-          return changed();
-        }
-      } catch {
-        return changed();
+      const finalCheck = verifyFinalTarget(candidate.value, after);
+      if (!finalCheck.ok) {
+        return finalCheck;
       }
 
       const scan = scanContent(buffer);
       const text = scan.binary ? null : new TextDecoder("utf-8").decode(buffer);
-      return ok({
+      const value: WorkspaceReadResult = {
         root_id: candidate.value.root.root_id,
         path_rel: candidate.value.path_rel,
         byte_length: openedLength,
@@ -875,7 +996,97 @@ export function createWorkspaceReadPort(deps: WorkspaceReadPortDeps): WorkspaceR
         encoding: scan.encoding,
         content_hash: hashBytes(buffer),
         modified_at: Number(opened.mtimeMs)
-      });
+      };
+
+      // The guard runs after decode/hash as well: a deadline or cancellation
+      // that lands during that work must not return a value.
+      const afterWork = readGuard(clock, monotonic);
+      if (!afterWork.ok) {
+        return afterWork;
+      }
+
+      return ok({ value, target: candidate.value, observed: after, clock, input });
+    } catch {
+      return changed();
+    } finally {
+      try {
+        closeSync(fd);
+      } catch {
+        // Closing a read-only descriptor has no business meaning here.
+      }
+    }
+  }
+
+  async function readFile(
+    input: WorkspaceReadInput
+  ): Promise<Result<WorkspaceReadResult, ErrorEnvelope>> {
+    const clock = makeClock(deps, input);
+    const core = readCore(clock, input, false);
+    if (!core.ok) {
+      return core;
+    }
+    return ok(core.value.value);
+  }
+
+  async function readObserved(
+    input: WorkspaceReadInput
+  ): Promise<Result<WorkspaceObservedValue, ErrorEnvelope>> {
+    const clock = makeClock(deps, input);
+    const core = readCore(clock, input, true);
+    if (!core.ok) {
+      return core;
+    }
+    const observation = core.value;
+    return ok({
+      value: observation.value,
+      checkSync: (): Result<void, ErrorEnvelope> => checkObservation(observation)
+    });
+  }
+
+  function checkObservation(observation: ReadCore): Result<void, ErrorEnvelope> {
+    // The original clock, not a renewed one: the guard cannot extend the call.
+    const guarded = readGuard(observation.clock, monotonic);
+    if (!guarded.ok) {
+      return guarded;
+    }
+
+    // Reuse the admission/containment/sensitive/per-segment symlink/realpath
+    // inspector instead of a parallel check.
+    const current = inspectTargetByPath(deps, {
+      path: observation.input.path,
+      root_id: observation.input.root_id
+    });
+    if (!current.ok) {
+      return changed();
+    }
+    if (
+      current.value.root.root_id !== observation.target.root.root_id ||
+      current.value.path_rel !== observation.target.path_rel ||
+      current.value.absolute !== observation.target.absolute ||
+      !current.value.stats.isFile() ||
+      !sameIdentity(observation.target.root.stats, current.value.root.stats) ||
+      !sameVersion(observation.target.root.stats, current.value.root.stats) ||
+      !sameIdentity(observation.observed, current.value.stats) ||
+      !sameVersion(observation.observed, current.value.stats)
+    ) {
+      return changed();
+    }
+
+    const openedFd = openReadOnlyNoFollow(current.value.absolute);
+    if (!openedFd.ok) {
+      return changed();
+    }
+    const fd = openedFd.value;
+    try {
+      const opened = fstatSync(fd, { bigint: true });
+      if (
+        !opened.isFile() ||
+        !sameIdentity(observation.observed, opened) ||
+        !sameVersion(observation.observed, opened)
+      ) {
+        return changed();
+      }
+      return verifyFinalTarget(observation.target, observation.observed);
     } catch {
       return changed();
     } finally {
@@ -937,7 +1148,8 @@ export function createWorkspaceReadPort(deps: WorkspaceReadPortDeps): WorkspaceR
   return {
     list,
     read: readFile,
-    stat: statFile
+    stat: statFile,
+    readObserved
   };
 }
 
@@ -985,7 +1197,17 @@ export function createWorkspaceRootsFromRegistry(
       if (!found.ok || found.value.approved_root === null) {
         continue;
       }
-      roots.push({ root_id: found.value.root_id, path: found.value.approved_root });
+      roots.push({
+        root_id: found.value.root_id,
+        path: found.value.approved_root,
+        identity_pin: {
+          schema_version: "rsi.root_identity/1",
+          root_id: found.value.root_id,
+          identity_kind: found.value.identity_kind,
+          device_id: found.value.device_id,
+          file_id: found.value.file_id
+        }
+      });
     }
     return roots;
   };

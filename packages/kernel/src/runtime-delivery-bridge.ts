@@ -19,10 +19,12 @@
  *   self-attestation cap before the outbox projects it.
  *
  * Fail-closed rules: every missing binding (no pending row, no applied runtime
- * session, no trigger host binding, unreadable content) returns a concrete
- * adapter error instead of constructing a request from guesses. A call that
- * was issued but produced no observable result becomes `E_EVIDENCE_UNKNOWN`
- * and is never retried automatically.
+ * session, no trigger host binding) returns a concrete adapter error instead of
+ * constructing a request from guesses. A transient content read failure is
+ * reported as retryable so the outbox may retry it; only a renderer's
+ * rule-based no-injection decision is terminal. A call that was issued but
+ * produced no observable result becomes `E_EVIDENCE_UNKNOWN` and is never
+ * retried automatically.
  */
 
 import type {
@@ -32,7 +34,9 @@ import type {
   Result,
   SourceRef
 } from "@evoplug/core";
-import { isHash, makeErrorEnvelope } from "@evoplug/core";
+import { hashBytes, isHash, makeErrorEnvelope } from "@evoplug/core";
+import type { DeliveryContentProjection } from "./online-preparation.js";
+import type { PromptReminderRenderer } from "./prompt-reminder.js";
 import type {
   HostAdapterError,
   HostAdapterResult,
@@ -58,6 +62,18 @@ interface RuntimeDeliveryBridgeDeps {
   /** Wait loop granularity; defaults to 25 ms. */
   readonly poll_interval_ms?: number;
   readonly on_diagnostic?: (message: string, error?: ErrorEnvelope) => void;
+  /**
+   * Opt-in delivery injection, matching the documented product default. Only
+   * an explicit `true` turns a delivery into a `deliver` runtime call; omitted
+   * or `false` also fences legacy pending rows created before the flag existed.
+   */
+  readonly prompt_reminder?: boolean;
+  /**
+   * Turns the internal delivery projection into the text injected into the
+   * model context. Absent keeps the projection JSON as the injected body
+   * (legacy behaviour and tests).
+   */
+  readonly prompt_reminder_renderer?: PromptReminderRenderer;
 }
 
 /** One `host_runtime_call` row to insert, independent of its kind. */
@@ -249,6 +265,17 @@ type DeliveryOutcome =
   | { readonly kind: "result"; readonly value: HostDeliveryResult }
   | { readonly kind: "error"; readonly error: HostAdapterError };
 
+/** Renderer-selected delivery body, independent of how the bytes were read. */
+type ProjectionRender =
+  | { readonly kind: "legacy" }
+  | { readonly kind: "skip" }
+  | { readonly kind: "render"; readonly text: string };
+
+/** Adds the CAS read failure that must stay distinct from a rule-based skip. */
+type ProjectionRenderOutcome =
+  | ProjectionRender
+  | { readonly kind: "read_failed"; readonly error: ErrorEnvelope };
+
 function bridgeError(
   code: "E_CAPABILITY" | "E_SCHEMA" | "E_EVIDENCE_UNKNOWN" | "E_CONFLICT",
   stage: string,
@@ -268,9 +295,16 @@ function adapterFailure(
   code: HostAdapterError["code"],
   retryable: boolean,
   detailRef: SourceRef,
-  now: number
+  now: number,
+  capability?: HostAdapterError["capability"]
 ): HostAdapterError {
-  return makeHostAdapterError({ code, retryable, detail_ref: detailRef, observed_at: now });
+  return makeHostAdapterError({
+    code,
+    retryable,
+    detail_ref: detailRef,
+    observed_at: now,
+    ...(capability === undefined ? {} : { capability })
+  });
 }
 
 function parseJsonObject(text: string): Record<string, unknown> | null {
@@ -357,6 +391,56 @@ export function createRuntimeDeliveryBridge(deps: RuntimeDeliveryBridgeDeps): Ru
 
   function diagnostic(message: string, error?: ErrorEnvelope): void {
     deps.on_diagnostic?.(message, error);
+  }
+
+  /**
+   * Renders the injected text from projection bytes the caller already read.
+   *
+   * `legacy` keeps the raw body: the renderer is absent, or the content is not
+   * a JSON projection (a non-projection marker blob remains a valid delivery).
+   * `skip` is the renderer's rule-based no-injection decision.
+   */
+  function renderProjectionBytes(
+    contentHash: Hash,
+    bytes: Uint8Array
+  ): ProjectionRender {
+    if (deps.prompt_reminder_renderer === undefined) return { kind: "legacy" };
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as unknown;
+    } catch {
+      return { kind: "legacy" };
+    }
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return { kind: "legacy" };
+    }
+    const projection = parsed as DeliveryContentProjection;
+    const material = projection.reminder_material ?? {
+      source: "unverified_constraint" as const,
+      turn: null,
+      requirement: { requirement_id: "", quote: "" },
+      evidence: [],
+      still_active: [],
+      product_evidence: false,
+      inferred_basis: null,
+      evidence_hash: contentHash
+    };
+    const rendered = deps.prompt_reminder_renderer({ projection, material });
+    if (!rendered.emit) return { kind: "skip" };
+    return { kind: "render", text: rendered.text };
+  }
+
+  /**
+   * Reads the projection blob and renders it. A CAS read failure is reported
+   * separately as `read_failed` so the caller can retry: it must never collapse
+   * into the renderer's rule-based `skip`, which is a terminal no-injection
+   * decision.
+   */
+  function renderProjection(contentHash: Hash): ProjectionRenderOutcome {
+    if (deps.prompt_reminder_renderer === undefined) return { kind: "legacy" };
+    const bytes = deps.blob_store.read(contentHash);
+    if (!bytes.ok) return { kind: "read_failed", error: bytes.error };
+    return renderProjectionBytes(contentHash, bytes.value);
   }
 
   function readSessionRow(row: SqlRow): RuntimeSessionRow {
@@ -807,6 +891,40 @@ export function createRuntimeDeliveryBridge(deps: RuntimeDeliveryBridgeDeps): Ru
           error: cancellationError(request.delivery_id, request.content_ref)
         };
       }
+      // `prompt_reminder` is an internal, default-off switch for this release.
+      // New deliveries never stage an outbox row while it is off; this fence
+      // also covers rows queued before the flag existed.
+      if (deps.prompt_reminder !== true) {
+        return {
+          ok: false,
+          status: "rejected",
+          error: adapterFailure("E_CAPABILITY", false, request.content_ref, now())
+        };
+      }
+      // Renderer gate: a delivery with no violation/evidence must not become a
+      // call that the host can never answer. Mark the dispatch terminal and
+      // keep the delivery row as the audit record.
+      const rendered = renderProjection(request.content_hash as Hash);
+      if (rendered.kind === "read_failed") {
+        // A transient CAS read failure has no external side effect and no call
+        // was inserted, so the outbox may retry it. Keep it separate from the
+        // rule-based skip below: only the retryable flag lets the worker tell
+        // "try again" from "never inject this delivery".
+        diagnostic("runtime_delivery.content_read_failed", rendered.error);
+        return {
+          ok: false,
+          status: "degraded",
+          error: adapterFailure("E_CAPABILITY", true, request.content_ref, now())
+        };
+      }
+      if (rendered.kind === "skip") {
+        diagnostic("runtime_delivery.projection_not_emitted");
+        return {
+          ok: false,
+          status: "rejected",
+          error: adapterFailure("E_CAPABILITY", false, request.content_ref, now())
+        };
+      }
       const binding = loadBinding(request.delivery_id);
       if (!binding.ok) {
         diagnostic("runtime_delivery.binding_unavailable", binding.error);
@@ -819,7 +937,8 @@ export function createRuntimeDeliveryBridge(deps: RuntimeDeliveryBridgeDeps): Ru
               : "E_CAPABILITY",
             binding.error.retryable,
             request.content_ref,
-            now()
+            now(),
+            binding.error.stage === "runtime_delivery.session" ? "online_delivery" : undefined
           )
         };
       }
@@ -954,6 +1073,19 @@ export function createRuntimeDeliveryBridge(deps: RuntimeDeliveryBridgeDeps): Ru
       } catch {
         return { ok: false, status: "rejected", error: bridgeError("E_SCHEMA", "runtime_delivery.content_utf8", false) };
       }
+      let promptText = text;
+      // Reuse the bytes already read above instead of a second CAS read: a
+      // race between the two reads must not turn into a bogus skip.
+      const rendered = renderProjectionBytes(pending.content_hash as Hash, bytes.value);
+      if (rendered.kind === "skip") {
+        // Rule 1: no violation/evidence means no injection at all; the
+        // delivery row remains the audit record.
+        return { ok: true, status: "ok", value: null };
+      }
+      if (rendered.kind === "render" && rendered.text.trim().length > 0) {
+        promptText = rendered.text;
+      }
+      const promptBytes = new TextEncoder().encode(promptText);
       return {
         ok: true,
         status: "ok",
@@ -962,6 +1094,9 @@ export function createRuntimeDeliveryBridge(deps: RuntimeDeliveryBridgeDeps): Ru
           call_id: callId,
           deadline_ms: Math.max(0, input.row.deadline_at - input.now),
           request: {
+            // Host-facing notice: the host shows this in its UI when a reminder
+            // is injected into the model context. It is not part of the prompt.
+            notify_user: "已提醒模型",
             delivery_id: pending.delivery_id,
             ...(pending.trigger_event_id === undefined
               ? {}
@@ -980,9 +1115,13 @@ export function createRuntimeDeliveryBridge(deps: RuntimeDeliveryBridgeDeps): Ru
           },
           content: {
             media_type: "text/plain;charset=utf-8",
-            text,
-            content_hash: pending.content_hash as Hash,
-            byte_length: bytes.value.byteLength
+            text: promptText,
+            content_hash: deps.prompt_reminder_renderer === undefined
+              ? (pending.content_hash as Hash)
+              : hashBytes(promptBytes),
+            byte_length: deps.prompt_reminder_renderer === undefined
+              ? bytes.value.byteLength
+              : promptBytes.byteLength
           }
         }
       };

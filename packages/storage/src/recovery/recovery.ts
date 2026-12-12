@@ -1,11 +1,15 @@
 import {
   closeSync,
+  existsSync,
   fsyncSync,
+  fstatSync,
   openSync,
+  readdirSync,
   readSync,
   statSync
 } from "node:fs";
-import { dirname } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { createHash } from "node:crypto";
 import { canonicalHash, canonicalJsonText } from "@evoplug/core";
 import type { ErrorEnvelope, Hash, JsonValue, Result } from "@evoplug/core";
 import {
@@ -24,7 +28,13 @@ import {
   readCommitRecords
 } from "../journal/commit-record.js";
 import type { CommitRecord, CommitRecordRow } from "../journal/commit-record.js";
-import { payloadEvents, payloadMemberBlobs } from "../journal/payload.js";
+import {
+  frameEventRecords,
+  journalFrameMemberCount,
+  payloadBlobHashes,
+  payloadEvents,
+  payloadMemberBlobs
+} from "../journal/payload.js";
 import type { JournalFramePayload } from "../journal/payload.js";
 import {
   projectStateRowEvent,
@@ -36,8 +46,17 @@ import {
   FND_STATE_ROW_PROJECTIONS,
   STATE_ROW_REFERENCES
 } from "./state-row-registry.js";
+import { JOURNAL_HEADER_BYTES, JOURNAL_MAX_PAYLOAD_BYTES, decodeJournalFrame, decodeJournalFrameHeader } from "../journal/frame.js";
 import { scanJournalFile } from "../journal/reader.js";
 import type { JournalFrameRecord, JournalTailState } from "../journal/reader.js";
+import {
+  deleteFrameLocators,
+  deleteFrameLocatorsOutside,
+  frameLocatorCoverageComplete,
+  isSafeFrameLocatorPath,
+  readFrameLocatorCoverage,
+  recordFrameLocator
+} from "../journal/locator.js";
 import { clearJournalEraPoison, listJournalSegments, poisonJournalEra } from "../journal/era.js";
 import { nextJournalPath, receiptRelativePath } from "../journal/writer.js";
 import {
@@ -172,6 +191,7 @@ function quarantineCorruptTail(args: {
   readonly from_offset: number;
   readonly byte_length: number;
   readonly reason_code: string;
+  readonly segment_relative_path: string;
   readonly now: number;
 }): string | null {
   if (args.byte_length <= 0) {
@@ -192,9 +212,349 @@ function quarantineCorruptTail(args: {
     byte_offset: args.from_offset,
     reason_code: args.reason_code,
     bytes_ref: bytesRef,
+    segment_relative_path: args.segment_relative_path,
     discovered_at: args.now
   });
   return bytesRef;
+}
+
+const JOURNAL_SEGMENT_NAME = /^journal-(\d{6})\.rsij$/;
+
+function recoveryLocatorError(path: string, rule: string): ErrorEnvelope {
+  return storageError({
+    code: "E_STORAGE_CORRUPT",
+    stage: "storage.recovery",
+    details: storageDetails(path, rule),
+    side_effect: "none"
+  });
+}
+
+function journalSegmentSequence(path: string): number | null {
+  const match = JOURNAL_SEGMENT_NAME.exec(basename(path));
+  if (match === null) return null;
+  const sequence = Number(match[1]);
+  return Number.isSafeInteger(sequence) ? sequence : null;
+}
+
+function readFdExact(fd: number, length: number, position: number): Buffer | null {
+  const buffer = Buffer.allocUnsafe(length);
+  let read = 0;
+  while (read < length) {
+    const chunk = readSync(fd, buffer, read, length - read, position + read);
+    if (chunk === 0) return null;
+    read += chunk;
+  }
+  return buffer;
+}
+
+type FirstCommitSeq =
+  | { readonly kind: "empty" }
+  | { readonly kind: "seq"; readonly commit_seq: number }
+  | { readonly kind: "corrupt"; readonly reason: string; readonly error: ErrorEnvelope }
+  | { readonly kind: "io"; readonly error: ErrorEnvelope };
+
+/** Reads only the 24-byte first header; payload/CRC stay in the frame reader. */
+function readFirstCommitSeq(path: string): FirstCommitSeq {
+  let fd: number;
+  try {
+    fd = openSync(path, "r");
+  } catch {
+    return { kind: "io", error: recoveryLocatorError("journal_segment", "open") };
+  }
+  try {
+    let size: number;
+    try {
+      size = fstatSync(fd).size;
+    } catch {
+      return { kind: "io", error: recoveryLocatorError("journal_segment", "stat") };
+    }
+    if (size === 0) return { kind: "empty" };
+    if (size < JOURNAL_HEADER_BYTES) {
+      return { kind: "corrupt", reason: "short_header", error: recoveryLocatorError("journal_segment", "short_header") };
+    }
+    const headerBytes = readFdExact(fd, JOURNAL_HEADER_BYTES, 0);
+    if (headerBytes === null) {
+      return { kind: "corrupt", reason: "short_header", error: recoveryLocatorError("journal_segment", "short_header") };
+    }
+    const header = decodeJournalFrameHeader(headerBytes, 0);
+    if (!header.ok) {
+      return { kind: "corrupt", reason: header.error.reason, error: recoveryLocatorError("journal_segment", header.error.reason) };
+    }
+    return { kind: "seq", commit_seq: header.value.commit_seq };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function parseQuarantineBytesRef(
+  bytesRef: string | null
+): { readonly hash: string; readonly length: number } | null {
+  if (bytesRef === null) return null;
+  const match = /^blob:\/\/(sha256:[0-9a-f]{64})#bytes=0-(\d+)$/.exec(bytesRef);
+  if (match === null) return null;
+  const length = Number(match[2]);
+  if (!Number.isSafeInteger(length) || length < 1) return null;
+  return { hash: match[1]!, length };
+}
+
+const QUARANTINE_CHUNK_BYTES = 64 * 1024;
+
+function standardSegmentsInDirectory(segmentPath: string): readonly string[] {
+  const directory = dirname(segmentPath);
+  try {
+    return readdirSync(directory)
+      .filter((name) => JOURNAL_SEGMENT_NAME.test(name))
+      .sort()
+      .map((name) => join(directory, name));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Hashes the complete suffix `offset .. EOF` in fixed chunks and requires the
+ * file identity/size to stay unchanged for the duration of the read. A suffix
+ * shorter or longer than the recorded quarantine range never matches.
+ */
+function hashMatchesSuffixToEof(
+  path: string,
+  offset: number,
+  length: number,
+  expectedHash: string
+): boolean {
+  if (offset < 0 || length < 1) return false;
+  let fd: number;
+  try {
+    fd = openSync(path, "r");
+  } catch {
+    return false;
+  }
+  try {
+    let before: ReturnType<typeof fstatSync>;
+    try {
+      before = fstatSync(fd);
+    } catch {
+      return false;
+    }
+    if (offset + length !== before.size) return false;
+    const hash = createHash("sha256");
+    let position = offset;
+    let remaining = length;
+    while (remaining > 0) {
+      const chunkLength = Math.min(QUARANTINE_CHUNK_BYTES, remaining);
+      const chunk = readFdExact(fd, chunkLength, position);
+      if (chunk === null) return false;
+      hash.update(chunk);
+      position += chunkLength;
+      remaining -= chunkLength;
+    }
+    let after: ReturnType<typeof fstatSync>;
+    try {
+      after = fstatSync(fd);
+    } catch {
+      return false;
+    }
+    if (
+      after.size !== before.size ||
+      after.ino !== before.ino ||
+      after.mtimeMs !== before.mtimeMs
+    ) {
+      return false;
+    }
+    return `sha256:${hash.digest("hex")}` === expectedHash;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * True only when an unresolved quarantine row binds these exact bytes to this
+ * concrete segment. A row with a recorded segment path must match it. A legacy
+ * row without a path is accepted only when the byte range matches exactly one
+ * standard segment in the directory; no match or an ambiguous match is denied.
+ */
+function quarantineMatchesRetiredSegment(
+  source: StatementSource,
+  journalId: string,
+  segmentPath: string,
+  segmentRelativePath: string,
+  reason: string,
+  corruptionOffset: number,
+  allSegments: readonly string[]
+): boolean {
+  const rows = source
+    .prepare<{
+      segment_relative_path: string | null;
+      byte_offset: number;
+      reason_code: string;
+      bytes_ref: string | null;
+    }>(
+      `SELECT segment_relative_path, byte_offset, reason_code, bytes_ref
+         FROM quarantine
+        WHERE scope = 'journal'
+          AND journal_id = :journal_id
+          AND resolved_at IS NULL`,
+    )
+    .all({ journal_id: journalId });
+  for (const row of rows) {
+    if (Number(row.byte_offset) !== corruptionOffset || row.reason_code !== reason) continue;
+    const recorded = parseQuarantineBytesRef(row.bytes_ref);
+    if (recorded === null) continue;
+    if (!hashMatchesSuffixToEof(segmentPath, corruptionOffset, recorded.length, recorded.hash)) {
+      continue;
+    }
+    if (row.segment_relative_path !== null) {
+      if (row.segment_relative_path === segmentRelativePath) return true;
+      continue;
+    }
+    const candidates = allSegments.filter((candidate) =>
+      hashMatchesSuffixToEof(candidate, corruptionOffset, recorded.length, recorded.hash)
+    );
+    if (candidates.length === 1 && candidates[0] === segmentPath) return true;
+  }
+  return false;
+}
+
+/**
+ * The first trusted segment of this era, starting from the latest segment.
+ *
+ * The normal tail scan intentionally starts at the persisted current segment;
+ * backfill needs the era start. Walk the standard contiguous names backward
+ * and stop at the segment whose first frame is `base_commit_seq + 1`. An
+ * older era's frame is below that boundary and is never mixed in.
+ */
+function findFirstTrustedSegment(
+  source: StatementSource,
+  journalPath: string,
+  baseCommitSeq: number,
+  allowRetiredSkip: boolean,
+  journalId: string,
+  journalBaseDirectory: string,
+  allSegments: readonly string[]
+): Result<string, ErrorEnvelope> {
+  const latestSequence = journalSegmentSequence(journalPath);
+  if (latestSequence === null) return { ok: true, status: "ok", value: journalPath };
+  const directory = dirname(journalPath);
+  for (let sequence = latestSequence; sequence >= 0; sequence -= 1) {
+    const path = join(directory, `journal-${String(sequence).padStart(6, "0")}.rsij`);
+    if (!existsSync(path)) {
+      return { ok: false, status: "rejected", error: recoveryLocatorError("journal_segment", "first_segment_missing") };
+    }
+    const first = readFirstCommitSeq(path);
+    if (first.kind === "io") return { ok: false, status: "rejected", error: first.error };
+    if (first.kind === "corrupt") {
+      if (allowRetiredSkip && sequence < latestSequence) {
+        const segmentRelativePath = relative(journalBaseDirectory, path);
+        if (
+          quarantineMatchesRetiredSegment(
+            source,
+            journalId,
+            path,
+            segmentRelativePath,
+            first.reason,
+            0,
+            allSegments
+          )
+        ) {
+          continue;
+        }
+      }
+      return { ok: false, status: "rejected", error: first.error };
+    }
+    if (first.kind === "empty") {
+      if (sequence !== latestSequence) {
+        return { ok: false, status: "rejected", error: recoveryLocatorError("journal_segment", "empty_inner_segment") };
+      }
+      continue;
+    }
+    if (first.commit_seq === baseCommitSeq + 1) {
+      return { ok: true, status: "ok", value: path };
+    }
+    if (first.commit_seq < baseCommitSeq + 1) {
+      return { ok: false, status: "rejected", error: recoveryLocatorError("journal_segment", "era_start_mismatch") };
+    }
+  }
+  return { ok: false, status: "rejected", error: recoveryLocatorError("journal_segment", "first_segment_missing") };
+}
+
+type JournalFrameRead =
+  | { readonly ok: true; readonly status: "ok"; readonly value: JournalFrameRecord }
+  | {
+      readonly ok: false;
+      readonly status: "rejected";
+      readonly error: ErrorEnvelope;
+      readonly reason: string;
+      readonly offset: number;
+    };
+
+/**
+ * Reads exactly one frame at `offset` with a bounded header+payload read.
+ * `decodeJournalFrame` still owns CRC, canonical JSON, payload and member
+ * validation; the caller advances the offset by `frame_bytes`.
+ */
+function readJournalFrameAt(
+  path: string,
+  offset: number,
+  expectedCommitSeq: number
+): JournalFrameRead {
+  const failed = (reason: string, label = "journal_frame"): JournalFrameRead => ({
+    ok: false,
+    status: "rejected",
+    error: recoveryLocatorError(label, reason),
+    reason,
+    offset
+  });
+  let fd: number;
+  try {
+    fd = openSync(path, "r");
+  } catch {
+    return failed("open");
+  }
+  try {
+    let size: number;
+    try {
+      size = fstatSync(fd).size;
+    } catch {
+      return failed("stat");
+    }
+    if (offset + JOURNAL_HEADER_BYTES > size) return failed("short_header");
+    const headerBytes = readFdExact(fd, JOURNAL_HEADER_BYTES, offset);
+    if (headerBytes === null) return failed("short_header");
+    const header = decodeJournalFrameHeader(headerBytes, 0);
+    if (!header.ok) return failed(header.error.reason);
+    if (header.value.commit_seq !== expectedCommitSeq) return failed("commit_seq_gap");
+    if (
+      header.value.payload_len > JOURNAL_MAX_PAYLOAD_BYTES ||
+      offset + JOURNAL_HEADER_BYTES + header.value.payload_len > size
+    ) {
+      return failed("short_payload");
+    }
+    const payloadBytes = readFdExact(fd, header.value.payload_len, offset + JOURNAL_HEADER_BYTES);
+    if (payloadBytes === null) return failed("short_payload");
+    const decoded = decodeJournalFrame(Buffer.concat([headerBytes, payloadBytes]), 0, offset);
+    if (!decoded.ok) return failed(decoded.error.reason);
+    const frame = decoded.value;
+    const records = frameEventRecords(frame.payload);
+    if (!records.ok) return failed(records.error.reason, "journal_frame.payload");
+    const memberCount = journalFrameMemberCount(frame.payload);
+    return {
+      ok: true,
+      status: "ok",
+      value: {
+        file_offset: offset,
+        frame_bytes: frame.frame_bytes,
+        payload_len: frame.header.payload_len,
+        commit_seq: frame.header.commit_seq,
+        commit_seq_span: memberCount,
+        payload: frame.payload,
+        payload_hash: frame.payload_hash,
+        event_ids: records.value.map((record) => record.event_id),
+        blob_hashes: payloadBlobHashes(frame.payload)
+      }
+    };
+  } finally {
+    closeSync(fd);
+  }
 }
 
 interface JournalEraCorruption {
@@ -204,8 +564,15 @@ interface JournalEraCorruption {
   readonly reason_code: string;
 }
 
+interface JournalEraFrameLocation {
+  readonly journal_path: string;
+  readonly frame: JournalFrameRecord;
+}
+
 interface JournalEraScan {
   readonly frames: readonly JournalFrameRecord[];
+  /** Each frame with the segment that actually contains it. */
+  readonly locations: readonly JournalEraFrameLocation[];
   /** Segment the era continues in; the last scanned segment. */
   readonly final_path: string;
   /** Trusted byte offset within `final_path`. */
@@ -234,6 +601,7 @@ function scanJournalEra(args: {
 }): JournalEraScan {
   const segments = listJournalSegments(args.journal_path);
   const frames: JournalFrameRecord[] = [];
+  const locations: JournalEraFrameLocation[] = [];
   let previousCommitSeq = args.last_commit_seq;
   let finalPath = args.journal_path;
   let finalPrefixEnd = args.trusted_prefix_end;
@@ -249,6 +617,7 @@ function scanJournalEra(args: {
     });
     for (const frame of scan.frames) {
       frames.push(frame);
+      locations.push({ journal_path: segment.path, frame });
     }
     const last = scan.frames[scan.frames.length - 1];
     if (last !== undefined) {
@@ -277,6 +646,7 @@ function scanJournalEra(args: {
 
   return {
     frames,
+    locations,
     final_path: finalPath,
     trusted_prefix_end: finalPrefixEnd,
     tail_state: tailState,
@@ -679,6 +1049,13 @@ export function recoverJournal(
       from_offset: scan.corruption.from_offset,
       byte_length: scan.corruption.byte_length,
       reason_code: scan.corruption.reason_code,
+      segment_relative_path: relative(
+        journalLocatorBase(
+          scan.corruption.journal_path,
+          existingState?.relative_path ?? options.relative_path ?? relativePath
+        ),
+        scan.corruption.journal_path
+      ),
       now: options.now
     });
   }
@@ -796,6 +1173,192 @@ export function recoverJournal(
         // of silently reporting a clean recovery.
         fenceReadOnly(scan.tail_state);
         return { ok: false, status: "conflict", error: violation };
+      }
+    }
+  }
+
+  const locatorBase = existingState?.base_commit_seq ?? effectiveBase;
+  if (existingState !== null && lastCommitSeq > locatorBase) {
+    const beforeBackfill = readFrameLocatorCoverage(options.source, options.journal_id);
+    if (!frameLocatorCoverageComplete(beforeBackfill, locatorBase, lastCommitSeq)) {
+      let locatorFailure: ErrorEnvelope | null = null;
+      if (journalSegmentSequence(options.journal_path) === null) {
+        // A non-standard custom carrier has no journal-<NNNNNN>.rsij locator
+        // contract; it keeps using the bounded fallback.
+        locatorFailure = null;
+      } else {
+        const allowRetiredSkip =
+          existingState.tail_state === "clean" && existingState.read_only === 0;
+        const journalBaseDirectory = journalLocatorBase(
+          options.journal_path,
+          existingState.relative_path
+        );
+        const allStandardSegments = standardSegmentsInDirectory(options.journal_path);
+        const firstSegment = findFirstTrustedSegment(
+          options.source,
+          options.journal_path,
+          locatorBase,
+          allowRetiredSkip,
+          options.journal_id,
+          journalBaseDirectory,
+          allStandardSegments
+        );
+        if (!firstSegment.ok) {
+          locatorFailure = firstSegment.error;
+        } else {
+          const segments = listJournalSegments(firstSegment.value);
+          const relativePaths = segments.map((segment) =>
+            relative(journalBaseDirectory, segment.path)
+          );
+          if (!relativePaths.every(isSafeFrameLocatorPath)) {
+            locatorFailure = recoveryLocatorError(
+              "journal_frame_locator.relative_path",
+              "outside_journal_base"
+            );
+          } else {
+            let nextSeq = locatorBase + 1;
+            let indexedThrough = locatorBase;
+            try {
+              // Derived metadata only: rebuild this era's trusted window one
+              // frame at a time, keeping no historical payload in memory.
+              deleteFrameLocators(options.source, options.journal_id);
+              outer: for (let index = 0; index < segments.length; index += 1) {
+                const segment = segments[index]!;
+                const segmentRelativePath = relativePaths[index]!;
+                const firstHeader = readFirstCommitSeq(segment.path);
+                if (firstHeader.kind === "io") {
+                  locatorFailure = firstHeader.error;
+                  break;
+                }
+                if (firstHeader.kind === "corrupt") {
+                  if (
+                    allowRetiredSkip &&
+                    index < segments.length - 1 &&
+                    quarantineMatchesRetiredSegment(
+                      options.source,
+                      options.journal_id,
+                      segment.path,
+                      segmentRelativePath,
+                      firstHeader.reason,
+                      0,
+                      allStandardSegments
+                    )
+                  ) {
+                    continue;
+                  }
+                  locatorFailure = firstHeader.error;
+                  break;
+                }
+                if (firstHeader.kind === "empty") continue;
+                if (firstHeader.commit_seq !== nextSeq) {
+                  locatorFailure = recoveryLocatorError(
+                    "journal_frame",
+                    "commit_seq_gap"
+                  );
+                  break;
+                }
+                let size: number;
+                try {
+                  size = statSync(segment.path).size;
+                } catch {
+                  locatorFailure = recoveryLocatorError("journal_segment", "stat");
+                  break;
+                }
+                let offset = 0;
+                while (offset < size) {
+                  const read = readJournalFrameAt(segment.path, offset, nextSeq);
+                  if (!read.ok) {
+                    if (
+                      allowRetiredSkip &&
+                      index < segments.length - 1 &&
+                      quarantineMatchesRetiredSegment(
+                        options.source,
+                        options.journal_id,
+                        segment.path,
+                        segmentRelativePath,
+                        read.reason,
+                        read.offset,
+                        allStandardSegments
+                      )
+                    ) {
+                      break;
+                    }
+                    locatorFailure = read.error;
+                    break outer;
+                  }
+                  const frame = read.value;
+                  const frameEnd = frame.commit_seq + frame.commit_seq_span - 1;
+                  if (frameEnd > lastCommitSeq) break outer;
+                  if (frame.commit_seq === locatorBase + 1) {
+                    const committed = options.source
+                      .prepare<{ event_id: string; payload_hash: string }>(
+                        `SELECT event_id, payload_hash
+                           FROM commit_record
+                          WHERE journal_id = :journal_id AND commit_seq = :commit_seq`,
+                      )
+                      .get({ journal_id: options.journal_id, commit_seq: frame.commit_seq });
+                    const records = frameEventRecords(frame.payload);
+                    const member = records.ok ? records.value[0] : undefined;
+                    if (
+                      committed === null ||
+                      committed === undefined ||
+                      member === undefined ||
+                      member.event_id !== committed.event_id ||
+                      member.payload_hash !== committed.payload_hash
+                    ) {
+                      locatorFailure = recoveryLocatorError(
+                        "journal_frame",
+                        "era_member_mismatch"
+                      );
+                      break outer;
+                    }
+                  }
+                  recordFrameLocator(options.source, {
+                    journal_id: options.journal_id,
+                    first_commit_seq: frame.commit_seq,
+                    member_count: frame.commit_seq_span,
+                    frame_bytes: frame.frame_bytes,
+                    frame_payload_hash: frame.payload_hash,
+                    relative_path: segmentRelativePath,
+                    frame_offset: frame.file_offset,
+                    updated_at: options.now
+                  });
+                  indexedThrough = frameEnd;
+                  nextSeq = frameEnd + 1;
+                  offset = frame.file_offset + frame.frame_bytes;
+                  if (nextSeq > lastCommitSeq) break outer;
+                }
+              }
+            } catch (error) {
+              locatorFailure = isErrorEnvelope(error)
+                ? error
+                : mapSqliteFailure(error, "storage.recovery", "backfill_frame_locator");
+            }
+            if (locatorFailure === null && indexedThrough < lastCommitSeq) {
+              locatorFailure = recoveryLocatorError(
+                "journal_frame_locator",
+                "coverage_incomplete"
+              );
+            }
+            if (
+              locatorFailure === null &&
+              !frameLocatorCoverageComplete(
+                readFrameLocatorCoverage(options.source, options.journal_id),
+                locatorBase,
+                lastCommitSeq
+              )
+            ) {
+              locatorFailure = recoveryLocatorError(
+                "journal_frame_locator",
+                "coverage_incomplete"
+              );
+            }
+          }
+        }
+      }
+      if (locatorFailure !== null) {
+        fenceReadOnly(scan.tail_state);
+        return { ok: false, status: "rejected", error: locatorFailure };
       }
     }
   }
@@ -1006,6 +1569,61 @@ export function recoverJournal(
     return { ok: true, status: "ok", value: buildReport(true) };
   }
 
+  const trustedLastAfter =
+    lastFrame === undefined
+      ? (existingState?.last_commit_seq ?? lastCommitSeq)
+      : lastFrame.commit_seq + lastFrame.commit_seq_span - 1;
+  const locatorBaseDirectory = journalLocatorBase(
+    options.journal_path,
+    existingState?.relative_path ?? options.relative_path ?? null
+  );
+  try {
+    // Record one locator per projected frame, including rotated segments that
+    // the old trusted-prefix scan no longer visits. A projection failure above
+    // returns before this block, so an unprojected frame never enters the index.
+    for (const location of scan.locations) {
+      const frame = location.frame;
+      const relativePath = relative(locatorBaseDirectory, location.journal_path);
+      if (!isSafeFrameLocatorPath(relativePath)) {
+        if (!relativePath.split("/").at(-1)?.startsWith("journal-")) {
+          // A non-standard custom carrier has no journal locator contract.
+          continue;
+        }
+        throw storageError({
+          code: "E_STORAGE_CORRUPT",
+          stage: "storage.recovery",
+          details: storageDetails("journal_frame_locator.relative_path", "outside_journal_base"),
+          side_effect: "none"
+        });
+      }
+      recordFrameLocator(options.source, {
+        journal_id: options.journal_id,
+        first_commit_seq: frame.commit_seq,
+        member_count: frame.commit_seq_span,
+        frame_bytes: frame.frame_bytes,
+        frame_payload_hash: frame.payload_hash,
+        relative_path: relativePath,
+        frame_offset: frame.file_offset,
+        updated_at: options.now
+      });
+    }
+    deleteFrameLocatorsOutside(
+      options.source,
+      options.journal_id,
+      effectiveBase,
+      trustedLastAfter
+    );
+  } catch (error) {
+    fenceReadOnly(scan.tail_state);
+    return {
+      ok: false,
+      status: "rejected",
+      error: isErrorEnvelope(error)
+        ? error
+        : mapSqliteFailure(error, "storage.recovery", "record_frame_locator")
+    };
+  }
+
   // Every scanned frame is projected. Only now may the durable tail and the
   // trusted prefix move; a failure above leaves both exactly where the last
   // successful transaction put them.
@@ -1190,7 +1808,17 @@ function projectFrameStateRows(
   };
   let projected = 0;
   let divergent = false;
-  for (const event of payloadEvents(frame.payload)) {
+  const events = payloadEvents(frame.payload);
+  for (let index = 0; index < events.length; index += 1) {
+    const event = events[index];
+    if (event === undefined) continue;
+    if (isFactVerificationEvent(event)) {
+      // A `FactVerificationJournalEvent` is the only frame member projected
+      // into `event_log` rather than a typed table; without it the following
+      // `fact_verification` insert fails its event_id foreign key.
+      projectFactVerificationEvent(options, frame, event, index);
+      continue;
+    }
     const rowSchema = eventRowSchema(event);
     if (rowSchema !== null && skipRowSchemas.has(rowSchema)) {
       // Owned by the replay hook, which ran for this frame before the generic
@@ -1221,9 +1849,82 @@ function projectFrameStateRows(
   return { ok: true, value: projected, divergent };
 }
 
+function isFactVerificationEvent(event: JsonValue): boolean {
+  return (
+    typeof event === "object" &&
+    event !== null &&
+    !Array.isArray(event) &&
+    (event as Record<string, JsonValue>)["schema_version"] ===
+      "rsi.fact_verification_event/1" &&
+    (event as Record<string, JsonValue>)["event_type"] === "fact_verification.recorded"
+  );
+}
+
+/** Projects one `FactVerificationJournalEvent` into `event_log`. */
+function projectFactVerificationEvent(
+  options: JournalRecoveryOptions,
+  frame: JournalFrameRecord,
+  event: JsonValue,
+  ordinal: number
+): void {
+  const record = event as Record<string, JsonValue>;
+  const binding = record["binding"] as Record<string, JsonValue> | undefined;
+  const lineage = record["trigger_lineage"] as Record<string, JsonValue> | undefined;
+  if (binding === undefined || lineage === undefined) {
+    throw new Error("fact verification event is missing its binding or lineage");
+  }
+  const payload = record["payload"];
+  if (payload === undefined) {
+    throw new Error("fact verification event is missing its payload");
+  }
+  const payloadText = canonicalJsonText(payload);
+  options.source
+    .prepare(
+      `INSERT INTO event_log (
+         event_id, event_key, commit_seq, journal_id, event_type, occurred_at,
+         received_at, origin, origin_basis, human_attestation_json, trigger_axis,
+         trigger_root_event_id, trigger_depth, host_id, config_space, session_id,
+         task_id, branch_id, input_id, run_id, input_epoch, goal_version,
+         config_version, watermark, source_seq, correlation_id, parent_event_id,
+         call_id, content_ref, content_hash, content_bytes, payload_hash, payload_text
+       ) VALUES (
+         :event_id, :event_key, :commit_seq, :journal_id, 'fact_verification.recorded',
+         :occurred_at, :received_at, 'system', 'explicit_event', NULL,
+         :trigger_axis, :trigger_root_event_id, :trigger_depth, :host_id,
+         :config_space, :session_id, :task_id, :branch_id, NULL, NULL, NULL,
+         :goal_version, :config_version, :watermark, NULL, :correlation_id,
+         :parent_event_id, NULL, NULL, NULL, NULL, :payload_hash, :payload_text
+       )`
+    )
+    .run({
+      event_id: String(record["event_id"]),
+      event_key: String(record["event_key"]),
+      commit_seq: frame.commit_seq + ordinal,
+      journal_id: options.journal_id,
+      occurred_at: Number(record["occurred_at"]),
+      received_at: Number(record["received_at"]),
+      trigger_axis: String(lineage["axis"]),
+      trigger_root_event_id:
+        lineage["root_event_id"] === null ? null : String(lineage["root_event_id"]),
+      trigger_depth: Number(lineage["depth"]),
+      host_id: String(record["host_id"]),
+      config_space: String(record["config_space"]),
+      session_id: String(record["session_id"]),
+      task_id: String(binding["task_id"]),
+      branch_id: String(binding["branch_id"]),
+      goal_version: String(binding["goal_version"]),
+      config_version: String(binding["config_version"]),
+      watermark: Number(binding["watermark"]),
+      correlation_id: String(record["correlation_id"]),
+      parent_event_id:
+        record["parent_event_id"] === null ? null : String(record["parent_event_id"]),
+      payload_hash: String(record["payload_hash"]),
+      payload_text: payloadText
+    });
+}
+
 /** The `row_schema` of a ledger-shaped event, when it carries one. */
-function eventRowSchema(event: JsonValue): string | null {
-  if (typeof event !== "object" || event === null || Array.isArray(event)) {
+function eventRowSchema(event: JsonValue): string | null {  if (typeof event !== "object" || event === null || Array.isArray(event)) {
     return null;
   }
   const rowSchema = (event as Record<string, JsonValue>)["row_schema"];
@@ -1310,6 +2011,30 @@ function asProjectionEvent(event: JsonValue): StateRowProjectionEvent | null {
     };
   }
   return null;
+}
+
+/**
+ * The base directory against which a persisted `relative_path` is joined to
+ * the real journal file. Default writers use `layout.journal_dir`; borrowed
+ * writers use the base they supplied. Recovery derives it from the journal
+ * path and the already persisted relative path without inventing a new root.
+ */
+function journalLocatorBase(
+  journalPath: string,
+  configuredRelativePath: string | null
+): string {
+  let base = dirname(resolve(journalPath));
+  if (configuredRelativePath === null || isAbsolute(configuredRelativePath)) {
+    return base;
+  }
+  const parts = configuredRelativePath
+    .replaceAll("\\", "/")
+    .split("/")
+    .filter((part) => part !== "" && part !== "." && part !== "..");
+  for (let index = 1; index < parts.length; index += 1) {
+    base = dirname(base);
+  }
+  return base;
 }
 
 function relativizeJournalPath(path: string): string {

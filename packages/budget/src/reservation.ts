@@ -115,6 +115,7 @@ export interface BudgetClaimRequest {
   input_tokens_estimated: number;
   output_tokens_reserved: number;
   counting_method_version: string;
+  /** Absolute Unix epoch milliseconds; never a relative duration. Values below now or below 1e12 are rejected as E_SCHEMA before planning. */
   deadline_ms: number;
 }
 

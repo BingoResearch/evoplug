@@ -7,6 +7,7 @@
  */
 
 import type { IpcMethod } from "@evoplug/ipc";
+import { HOST_MODES } from "@evoplug/core";
 
 type CliOptionKind = "string" | "integer" | "boolean";
 
@@ -29,10 +30,15 @@ interface CliPositionalSpec {
 
 type LocalCommandId =
   | "init"
+  | "setup"
+  | "setup.jev"
   | "configure"
   | "configure.jev"
   | "configure.generation"
   | "configure.show"
+  | "features.list"
+  | "features.enable"
+  | "features.disable"
   | "install"
   | "uninstall"
   | "attach"
@@ -74,6 +80,8 @@ export interface CliCommandSpec {
   readonly positionals: readonly CliPositionalSpec[];
   readonly options: readonly CliOptionSpec[];
   readonly execution: CliExecution;
+  /** Literal invocations shown by `--help`; never executed. */
+  readonly examples?: readonly string[];
   /** Hidden commands are parseable but never listed in `--help`. */
   readonly hidden?: boolean;
 }
@@ -120,7 +128,54 @@ export const CLI_COMMANDS: readonly CliCommandSpec[] = [
     summary: "create the product home, config, database and IPC runtime",
     positionals: [],
     options: [boolOpt("non-interactive"), { ...boolOpt("test-mode") }],
-    execution: local("init")
+    execution: local("init"),
+    examples: ["evolve init", "evolve init --json"]
+  },
+  {
+    id: "setup",
+    path: ["setup"],
+    summary: "prepare one host: init (when needed), attach, and report Jev status",
+    positionals: [pos("target", false)],
+    options: [
+      boolOpt("skip-jev"),
+      boolOpt("yes"),
+      boolOpt("skip-probe"),
+      boolOpt("jev-key-stdin"),
+      stringOpt("jev-endpoint", false, "URL"),
+      stringOpt("jev-model", false, "ID"),
+      stringOpt("credential-env", false, "ENV"),
+      enumOpt("wire", false, ["feedback_json"], "WIRE"),
+      stringOpt("artifact-dir", false, "DIR"),
+      enumOpt("mode", false, HOST_MODES, "MODE"),
+      stringOpt("config-space", false, "NAME")
+    ],
+    execution: local("setup"),
+    examples: [
+      "evolve setup claude-code",
+      "evolve setup claude-code --skip-jev",
+      "evolve setup --artifact-dir ./dist/hosts"
+    ]
+  },
+  {
+    id: "setup.jev",
+    path: ["setup", "jev"],
+    summary: "store the Jev key file and register the Jev profile",
+    positionals: [],
+    options: [
+      stringOpt("jev-endpoint", true, "URL"),
+      stringOpt("jev-model", true, "ID"),
+      boolOpt("jev-key-stdin"),
+      stringOpt("credential-env", false, "ENV"),
+      stringOpt("request-max-tokens", false, "N"),
+      stringOpt("question-max-tokens", false, "N"),
+      enumOpt("wire", false, ["feedback_json"], "WIRE"),
+      boolOpt("skip-probe")
+    ],
+    execution: local("setup.jev"),
+    examples: [
+      "evolve setup jev --jev-endpoint https://example.test/v1/chat/completions --jev-model <model>",
+      "evolve setup jev --jev-endpoint https://example.test/v1/chat/completions --jev-model <model> --credential-env JEV_API_KEY"
+    ]
   },
   {
     id: "configure",
@@ -133,12 +188,17 @@ export const CLI_COMMANDS: readonly CliCommandSpec[] = [
       boolOpt("credential-stdin"),
       fileOpt("jev-input", false)
     ],
-    execution: local("configure")
+    execution: local("configure"),
+    examples: [
+      "evolve configure --show",
+      "evolve configure --input ./config.json",
+      "evolve configure --jev-input ./jev.json"
+    ]
   },
   {
     id: "configure.jev",
     path: ["configure", "jev"],
-    summary: "register the Jev endpoint, model and credential environment variable (semantic judgement is off: feature semantic_judge 暂时没有启用)",
+    summary: "register the Jev endpoint, model and credential environment variable (semantic judgement requires feature \"semantic_judge\", disabled by default)",
     positionals: [],
     options: [
       stringOpt("endpoint", true, "URL"),
@@ -146,6 +206,7 @@ export const CLI_COMMANDS: readonly CliCommandSpec[] = [
       stringOpt("credential-env", true, "ENV"),
       stringOpt("request-max-tokens", false, "N"),
       stringOpt("question-max-tokens", false, "N"),
+      enumOpt("wire", false, ["feedback_json"], "WIRE"),
       boolOpt("skip-probe")
     ],
     execution: local("configure.jev")
@@ -158,7 +219,7 @@ export const CLI_COMMANDS: readonly CliCommandSpec[] = [
     options: [
       stringOpt("host", true, "HOST"),
       stringOpt("model", false, "ID"),
-      stringOpt("credential-env", true, "ENV"),
+      stringOpt("credential-env", false, "ENV"),
       stringOpt("pricing-file", false, "FILE"),
       boolOpt("pricing-free"),
       // Used only when the host CLI's own provider config cannot be read
@@ -175,6 +236,30 @@ export const CLI_COMMANDS: readonly CliCommandSpec[] = [
     positionals: [],
     options: [],
     execution: local("configure.show")
+  },
+  {
+    id: "features.list",
+    path: ["features", "list"],
+    summary: "list the closed feature flags and their persisted state",
+    positionals: [],
+    options: [],
+    execution: local("features.list")
+  },
+  {
+    id: "features.enable",
+    path: ["features", "enable"],
+    summary: "enable one feature flag in config.json",
+    positionals: [pos("feature")],
+    options: [],
+    execution: local("features.enable")
+  },
+  {
+    id: "features.disable",
+    path: ["features", "disable"],
+    summary: "disable one feature flag in config.json",
+    positionals: [pos("feature")],
+    options: [],
+    execution: local("features.disable")
   },
   {
     id: "install",
@@ -234,10 +319,22 @@ export const CLI_COMMANDS: readonly CliCommandSpec[] = [
   {
     id: "uninstall",
     path: ["uninstall"],
-    summary: "remove managed files, keeping user content and data",
-    positionals: [],
-    options: [boolOpt("purge-data"), boolOpt("dry-run")],
-    execution: local("uninstall")
+    summary: "stop serve, detach hosts, remove managed files; keep adopted skills by default (--purge and --purge-data are the same)",
+    positionals: [pos("host", false)],
+    options: [
+      boolOpt("purge-data"),
+      boolOpt("purge"),
+      boolOpt("remove-skills"),
+      boolOpt("dry-run"),
+      boolOpt("yes")
+    ],
+    execution: local("uninstall"),
+    examples: [
+      "evolve uninstall",
+      "evolve uninstall --dry-run",
+      "evolve uninstall claude-code --remove-skills --yes",
+      "evolve uninstall --purge --yes"
+    ]
   },
   {
     id: "attach",
@@ -246,7 +343,7 @@ export const CLI_COMMANDS: readonly CliCommandSpec[] = [
     positionals: [pos("host")],
     options: [
       stringOpt("config-space", false, "NAME"),
-      stringOpt("mode", false, "MODE"),
+      enumOpt("mode", false, HOST_MODES, "MODE"),
       stringOpt("artifact-dir", false, "DIR"),
       stringOpt("target", false, "TARGET_ID"),
       stringOpt("approval-id", false, "ID"),
@@ -265,14 +362,16 @@ export const CLI_COMMANDS: readonly CliCommandSpec[] = [
   {
     id: "serve",
     path: ["serve"],
-    summary: "run the kernel until SIGTERM",
+    summary: "run the kernel until SIGTERM or --idle-exit-ms elapses with no work",
     positionals: [],
     options: [
       boolOpt("foreground"),
+      intOpt("idle-exit-ms", false, 1, 86_400_000, "N"),
       stringOpt("generation-binding-key", false, "HASH"),
       fileOpt("generation-executable", false),
       stringOpt("jev-credential-env", false, "ENV"),
       stringOpt("jev-credential-ref", false, "REF"),
+      stringOpt("jev-allowed-host", false, "HOST"),
       stringOpt("jev-allowed-hosts", false, "HOSTS"),
       stringOpt("config-reload-host", false, "HOST_ID"),
       stringOpt("config-reload-executable", false, "FILE"),
@@ -283,7 +382,7 @@ export const CLI_COMMANDS: readonly CliCommandSpec[] = [
   {
     id: "status",
     path: ["status"],
-    summary: "read the SystemStatus axes (active_replay, config_autotune, semantic_judge, managed_blocks: 暂时没有启用 by default)",
+    summary: "read the SystemStatus axes (storage, ipc, budget, outbox, config, capabilities, recovery)",
     positionals: [],
     options: [],
     execution: ipc("status.get", "forbidden")
@@ -413,7 +512,7 @@ export const CLI_COMMANDS: readonly CliCommandSpec[] = [
   {
     id: "replay.create",
     path: ["replay", "create"],
-    summary: "validate and persist a ReplayPlanDraft (暂时没有启用)",
+    summary: "validate and persist a ReplayPlanDraft (requires feature \"active_replay\", disabled by default)",
     positionals: [],
     options: [fileOpt("plan", true), stringOpt("idempotency-key", true, "KEY")],
     execution: ipc("replay.create", "required")
@@ -421,7 +520,7 @@ export const CLI_COMMANDS: readonly CliCommandSpec[] = [
   {
     id: "replay.approve",
     path: ["replay", "approve"],
-    summary: "issue a live_external replay approval (暂时没有启用)",
+    summary: "issue a live_external replay approval (requires feature \"active_replay\", disabled by default)",
     positionals: [pos("replay_plan_id")],
     options: [
       stringOpt("plan-hash", true, "HASH"),
@@ -435,7 +534,7 @@ export const CLI_COMMANDS: readonly CliCommandSpec[] = [
   {
     id: "replay.revoke",
     path: ["replay", "revoke"],
-    summary: "revoke an active replay approval (暂时没有启用)",
+    summary: "revoke an active replay approval (requires feature \"active_replay\", disabled by default)",
     positionals: [pos("approval_id")],
     options: [
       stringOpt("approval-hash", true, "HASH"),
@@ -448,7 +547,7 @@ export const CLI_COMMANDS: readonly CliCommandSpec[] = [
   {
     id: "replay.reject",
     path: ["replay", "reject"],
-    summary: "reject a plan and revoke its active approvals (暂时没有启用)",
+    summary: "reject a plan and revoke its active approvals (requires feature \"active_replay\", disabled by default)",
     positionals: [pos("replay_plan_id")],
     options: [
       stringOpt("plan-hash", true, "HASH"),
@@ -461,7 +560,7 @@ export const CLI_COMMANDS: readonly CliCommandSpec[] = [
   {
     id: "replay.reconcile",
     path: ["replay", "reconcile"],
-    summary: "clear the unknown fence after proving no process survives (暂时没有启用)",
+    summary: "clear the unknown fence after proving no process survives (requires feature \"active_replay\", disabled by default)",
     positionals: [pos("execution_id")],
     options: [
       stringOpt("fencing-token", true, "TOKEN"),
@@ -475,7 +574,7 @@ export const CLI_COMMANDS: readonly CliCommandSpec[] = [
   {
     id: "replay.execute",
     path: ["replay", "execute"],
-    summary: "authorize and start one replay execution (暂时没有启用)",
+    summary: "authorize and start one replay execution (requires feature \"active_replay\", disabled by default)",
     positionals: [pos("replay_plan_id")],
     options: [
       stringOpt("plan-hash", true, "HASH"),
@@ -487,7 +586,7 @@ export const CLI_COMMANDS: readonly CliCommandSpec[] = [
   {
     id: "replay.result",
     path: ["replay", "result"],
-    summary: "read one replay execution (暂时没有启用)",
+    summary: "read one replay execution (requires feature \"active_replay\", disabled by default)",
     positionals: [pos("execution_id")],
     options: [],
     execution: ipc("replay.result", "forbidden")

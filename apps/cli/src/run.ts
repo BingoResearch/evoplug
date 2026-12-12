@@ -14,7 +14,8 @@ import { IpcClient } from "@evoplug/ipc";
 import type { IpcParams, IpcRequestOptions } from "@evoplug/ipc";
 import { parseCliArguments } from "./args.js";
 import type { ParsedCommand } from "./args.js";
-import { CLI_COMMANDS, isCommandPrefix } from "./commands.js";
+import { CLI_COMMANDS, commandByPath, isCommandPrefix } from "./commands.js";
+import type { CliCommandSpec } from "./commands.js";
 import { cliFailure, cliSuccess, encodeResultValue, renderHuman } from "./result.js";
 import type { CliJsonOutput } from "./result.js";
 import {
@@ -37,7 +38,7 @@ import {
 } from "./support.js";
 import type { CliEnvironment, CliIo } from "./support.js";
 import { buildIpcCommand } from "./ipc-commands.js";
-import { readCredentialRefFromStdin, runLocalCommand, runStatusLocalCommand } from "./local-commands.js";
+import { readCredentialRefFromStdin, readHostsStatusLocal, readJevStatusLocal, runLocalCommand, runStatusLocalCommand } from "./local-commands.js";
 import type { LocalOutcome } from "./local-commands.js";
 
 export interface RunCliOptions {
@@ -65,47 +66,152 @@ function emitOutput(output: CliJsonOutput, json: boolean, io: CliIo): void {
   }
 }
 
+function usageLine(): string {
+  return "Usage: evolve <command> [options]\n       evolve <command> --help";
+}
+
+function visibleCommands() {
+  return CLI_COMMANDS.filter((spec) => spec.hidden !== true);
+}
+
 function helpText(): string {
   const lines: string[] = [
     `evolve ${PRODUCT_VERSION}`,
     "",
-    "Usage: evolve <command> [options]",
+    usageLine(),
     "",
     "Commands:"
   ];
-  for (const spec of CLI_COMMANDS) {
-    if (spec.hidden === true) continue;
+  for (const spec of visibleCommands()) {
     lines.push(`  ${spec.path.join(" ").padEnd(30)} ${spec.summary}`);
   }
   lines.push(
     "",
-    "Feature-gated subsystems (暂时没有启用):",
-    "  replay *                requires features: [\"active_replay\"] (暂时没有启用)",
-    "  config.trial * / config.space * (IPC) requires features: [\"config_autotune\"] (暂时没有启用)",
-    "  semantic judge          requires features: [\"semantic_judge\"] (暂时没有启用)",
-    "  memory / instructions    requires features: [\"managed_blocks\"] (暂时没有启用，第一版只支持 skill)",
+    "Feature-gated subsystems (disabled by default; enable the named feature):",
+    "  replay *                requires feature \"active_replay\"",
+    "  semantic judge          requires feature \"semantic_judge\"",
+    "  memory / instructions   requires feature \"managed_blocks\" (skills only in v1)",
     "",
-    "Global options:",
+    "Global options (place after the command):",
     "  --home DIR              product home (default: $EVOPLUG_HOME or ~/.evoplug)",
     "  --json                  print one rsi.cli/1 result object",
     "  --idempotency-key KEY   retry key for mutating IPC commands",
-    "  --help                  show this help",
+    "",
+    "Help and version (accepted anywhere):",
+    "  --help                  show this help; with a command, show its options",
     "  --version               show the product version"
   );
   return `${lines.join("\n")}\n`;
 }
 
+function commandUsage(spec: CliCommandSpec): string {
+  const positional = spec.positionals.map((item) => item.required ? `<${item.name}>` : `[${item.name}]`);
+  const options = spec.options.map((item) => {
+    const body = item.kind === "boolean"
+      ? `--${item.name}`
+      : `--${item.name} <${item.value_name ?? "VALUE"}>`;
+    return item.required ? body : `[${body}]`;
+  });
+  return ["evolve", ...spec.path, ...positional, ...options].join(" ");
+}
+
+function commandHelpText(spec: CliCommandSpec): string {
+  const positionals = spec.positionals.map((item) => ({
+    name: item.name,
+    required: item.required
+  }));
+  const options = spec.options.map((item) => ({
+    name: item.name,
+    value_name: item.kind === "boolean" ? null : (item.value_name ?? "VALUE"),
+    required: item.required,
+    enum_values: item.enum_values ?? null,
+    min: item.min ?? null,
+    max: item.max ?? null,
+    file: item.file === true
+  }));
+  return `${[
+    `evolve ${spec.path.join(" ")}`,
+    "",
+    spec.summary,
+    "",
+    commandUsage(spec),
+    "",
+    "Positionals:",
+    ...(positionals.length === 0
+      ? ["  (none)"]
+      : positionals.map((item) => `  ${item.name.padEnd(20)} ${item.required ? "required" : "optional"}`)),
+    "",
+    "Options:",
+    ...(options.length === 0
+      ? ["  (none)"]
+      : options.map((item) => {
+          const body = item.value_name === null ? "boolean" : `${item.value_name}${item.required ? ", required" : ""}`;
+          const closed = item.enum_values === null ? "" : ` (one of: ${item.enum_values.join(", ")})`;
+          const range = item.min === null || item.max === null ? "" : ` (${item.min}..${item.max})`;
+          const file = item.file ? " (file containing JSON)" : "";
+          return `  --${item.name.padEnd(18)} ${body}${closed}${range}${file}`;
+        })),
+    ...(spec.examples === undefined || spec.examples.length === 0
+      ? []
+      : ["", "Examples:", ...spec.examples.map((example) => `  ${example}`)]),
+    "",
+    "Global options (place after the command):",
+    "  --home DIR, --json, --idempotency-key KEY"
+  ].join("\n")}\n`;
+}
+
+function optionJson(spec: CliCommandSpec): JsonValue {
+  return encodeResultValue(spec.options.map((item) => ({
+    name: item.name,
+    kind: item.kind,
+    required: item.required,
+    value_name: item.value_name ?? null,
+    enum_values: item.enum_values ?? null,
+    min: item.min ?? null,
+    max: item.max ?? null,
+    file: item.file === true
+  })));
+}
+
+function commandHelpJson(spec: CliCommandSpec): CliJsonOutput {
+  return cliSuccess(
+    spec.path.join(" "),
+    encodeResultValue({
+      schema_version: "rsi.cli_help/1",
+      product_version: PRODUCT_VERSION,
+      command: spec.path.join(" "),
+      summary: spec.summary,
+      usage: commandUsage(spec),
+      positionals: encodeResultValue(spec.positionals.map((item) => ({
+        name: item.name,
+        required: item.required
+      }))),
+      options: optionJson(spec),
+      route: spec.execution.kind,
+      examples: encodeResultValue(spec.examples ?? [])
+    })
+  );
+}
+
 function helpJson(): CliJsonOutput {
-  const commands = CLI_COMMANDS.filter((spec) => spec.hidden !== true).map((spec) => ({
+  const commands = visibleCommands().map((spec) => ({
     command: spec.path.join(" "),
-    summary: spec.summary
+    summary: spec.summary,
+    usage: commandUsage(spec),
+    route: spec.execution.kind,
+    positionals: encodeResultValue(spec.positionals.map((item) => ({
+      name: item.name,
+      required: item.required
+    }))),
+    options: optionJson(spec),
+    examples: encodeResultValue(spec.examples ?? [])
   }));
   return cliSuccess(
     "help",
     encodeResultValue({
       schema_version: "rsi.cli_help/1",
       product_version: PRODUCT_VERSION,
-      usage: "evolve <command> [options]",
+      usage: usageLine(),
       commands
     })
   );
@@ -122,18 +228,32 @@ function versionJson(): CliJsonOutput {
   );
 }
 
-/** `--help`/`-h`/`help` and `--version`/`-v`/`version` short-circuit with exit 0. */
+/** Longest leading run of argv that names a command. */
+function leadingCommand(argv: readonly string[]): CliCommandSpec | null {
+  const path: string[] = [];
+  for (const token of argv) {
+    if (token.startsWith("-") || !isCommandPrefix(path, token)) {
+      break;
+    }
+    path.push(token);
+  }
+  return path.length === 0 ? null : commandByPath(path);
+}
+
+/** `--help`/`-h`/`help` and `--version`/`-v`/`version` short-circuit. */
 function handleMeta(argv: readonly string[], io: CliIo): number | null {
   if (argv.length === 0) {
-    return null;
+    io.stderr(`${usageLine()}\n`);
+    return EXIT_USAGE;
   }
   const json = wantsJson(argv);
   const first = argv[0];
   if (argv.includes("--help") || argv.includes("-h") || first === "help") {
+    const spec = leadingCommand(first === "help" ? argv.slice(1) : argv);
     if (json) {
-      emitOutput(helpJson(), true, io);
+      emitOutput(spec === null ? helpJson() : commandHelpJson(spec), true, io);
     } else {
-      io.stdout(helpText());
+      io.stdout(spec === null ? helpText() : commandHelpText(spec));
     }
     return EXIT_OK;
   }
@@ -217,7 +337,9 @@ function emitLocalOutcome(
   json: boolean,
   io: CliIo
 ): number {
-  if (outcome.diagnostic !== undefined) {
+  if (outcome.diagnostic !== undefined && !json) {
+    // With `--json`, stderr carries the bare ErrorEnvelope only; extra prose
+    // would break the one-object contract.
     io.stderr(`evolve ${command}: ${outcome.diagnostic}\n`);
   }
   const output = outcome.value.ok
@@ -225,6 +347,20 @@ function emitLocalOutcome(
     : cliFailure(command, outcome.value.error);
   emitOutput(output, json, io);
   return outcome.exit_code;
+}
+
+async function annotateStatusJev(
+  home: string,
+  value: JsonValue,
+  env: CliEnvironment
+): Promise<JsonValue> {
+  const jev = await readJevStatusLocal(home, env);
+  const hosts = await readHostsStatusLocal(home, env);
+  if (!isRecord(value)) return value;
+  const merged: Record<string, unknown> = { ...value };
+  if (jev !== null) merged["jev"] = jev;
+  if (hosts !== null) merged["hosts"] = hosts;
+  return encodeResultValue(merged);
 }
 
 async function runIpcCommand(
@@ -288,7 +424,9 @@ async function runIpcCommand(
       emitOutput(cliFailure(parsed.command, result.error), json, io);
       return exitCodeForFailure(result.status, result.error);
     }
-    emitOutput(cliSuccess(parsed.command, parsed.command === "status" ? annotateVia(result.value, "ipc") : result.value), json, io);
+    emitOutput(cliSuccess(parsed.command, parsed.command === "status"
+      ? annotateVia(await annotateStatusJev(home.value, result.value, env), "ipc")
+      : result.value), json, io);
     return EXIT_OK;
   } finally {
     process.removeListener("SIGINT", onSignal);
@@ -315,7 +453,9 @@ const DUAL_COMMANDS: ReadonlySet<string> = new Set([
   "configure.jev",
   "configure.generation",
   "configure.show",
-  "doctor"
+  "features.list",
+  "features.enable",
+  "features.disable"
 ]);
 
 /**
@@ -401,6 +541,18 @@ async function runDualIpc(
   }
 }
 
+/**
+ * Read-only invocations whose result must not depend on whether `serve`
+ * happens to be running: `configure --show` reads the persisted file on either
+ * route, so it always uses the local handler.
+ */
+function prefersLocalRoute(parsed: ParsedCommand): boolean {
+  return parsed.spec.id === "configure" &&
+    parsed.options.get("show") === true &&
+    !parsed.options.has("input") &&
+    parsed.options.get("credential-stdin") !== true;
+}
+
 /** Runs one CLI invocation and returns the documented exit code. */
 export async function runCli(
   argv: readonly string[],
@@ -425,7 +577,7 @@ export async function runCli(
   const command = parsed.value.command;
   try {
     if (parsed.value.spec.execution.kind === "local") {
-      if (DUAL_COMMANDS.has(parsed.value.spec.id)) {
+      if (DUAL_COMMANDS.has(parsed.value.spec.id) && !prefersLocalRoute(parsed.value)) {
         const home = resolveCliHome(parsed.value.home, env);
         if (home.ok && await ensureInitialized(home.value).then((ready) => ready.ok) && await kernelAvailable(home.value)) {
           return await runDualIpc(parsed.value, home.value, json, io);

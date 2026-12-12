@@ -69,7 +69,37 @@ export interface GenerationSpecDeclaration {
   };
 }
 
-export const OPENCODE_GENERATION_SPEC: GenerationSpecDeclaration = Object.freeze({
+const CREDENTIAL_ENV = Symbol.for("evoplug.cli_generation.credential_env_vars");
+
+/**
+ * Provider API-key variables read by OpenCode 2.1.4. The names are present in
+ * the installed binary's provider adapters; the list deliberately excludes
+ * non-credential `*_BASE_URL`/log switches.
+ */
+const PROVIDER_CREDENTIAL_ENV = Object.freeze([
+  "OPENCODE_API_KEY",
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "OPENAI_API_KEY",
+  "OPENROUTER_API_KEY",
+  "GOOGLE_GENERATIVE_AI_API_KEY",
+  "GOOGLE_VERTEX_API_KEY",
+  "AZURE_OPENAI_API_KEY",
+  "AZURE_API_KEY",
+  "GROQ_API_KEY",
+  "MISTRAL_API_KEY",
+  "XAI_API_KEY",
+  "COHERE_API_KEY",
+  "PERPLEXITY_API_KEY",
+  "TOGETHER_API_KEY",
+  "TOGETHER_AI_API_KEY",
+  "FIREWORKS_API_KEY",
+  "AI_GATEWAY_API_KEY",
+  "VERCEL_API_KEY"
+]);
+
+export const OPENCODE_GENERATION_SPEC: GenerationSpecDeclaration = Object.freeze(
+  Object.defineProperty({
   schema_version: "rsi.cli_generation_spec/1" as const,
   backend_id: "opencode.cli_spawn",
   host_id: OPENCODE_HOST_ID,
@@ -103,4 +133,8 @@ export const OPENCODE_GENERATION_SPEC: GenerationSpecDeclaration = Object.freeze
     max_output_bytes: 1_048_576,
     cancel_signal: "SIGTERM" as const
   })
-});
+  }, CREDENTIAL_ENV, {
+    value: PROVIDER_CREDENTIAL_ENV,
+    enumerable: false
+  })
+);

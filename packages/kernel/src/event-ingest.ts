@@ -32,6 +32,12 @@
  */
 
 import { basename, join, } from "node:path";
+import {
+  finalizeHostSourceContext,
+  parseHostSourceContext,
+  type PreparedHostSourceContextInput
+} from "./host-source-context.js";
+
 import { type ContentUpload, type ErrorCategory, type ErrorCode, type ErrorDetails, type ErrorEnvelope, type ErrorSideEffect, type EventDraft, type FailureStatus, type Hash, type HostId, type Id, type IngestReceipt, type JsonValue, type NativeMessageKind, type Result, type SourceRef, type VersionBinding } from "@evoplug/core";
 import {
   canonicalHash,
@@ -48,7 +54,8 @@ import {
   isValidConfigVersion,
   isValidGoalVersion,
   newId,
-  parseSourceRef
+  parseSourceRef,
+  toJsonValue
 } from "@evoplug/core";
 import type { IpcHandler } from "@evoplug/ipc";
 import type {
@@ -110,6 +117,12 @@ export interface EventIngestDeps {
   readonly config: EvoplugConfig;
   readonly now: () => number;
   readonly identity: EventIdentityResolver;
+  /**
+   * Kernel-private, per-call transport for a prepared host source context.
+   * Keyed by this call's IPC context object; the composition sets it before
+   * dispatch and clears it in `finally`. It is never part of params or draft.
+   */
+  readonly private_prepared_contexts?: WeakMap<object, PreparedHostSourceContextInput>;
   /** HOST capability proof; required only for `origin="human"`. */
   readonly proof?: OriginProofPort;
   /** Shared single-writer journal. Opened from `home`/`layout` when omitted. */
@@ -477,6 +490,47 @@ function optionalString(
   }
   if (typeof value !== "string" || value.length < minLength || value.length > maxLength) {
     return fail(schemaError(path, "string_length"));
+  }
+  return { ok: true, status: "ok", value };
+}
+
+/** Optional nullable string: absent stays undefined, explicit null is kept. */
+function optionalNullableString(
+  record: Record<string, unknown>,
+  key: string,
+  path: string,
+  minLength = 1,
+  maxLength = 4096
+): Result<string | null | undefined, ErrorEnvelope> {
+  const value = record[key];
+  if (value === undefined) {
+    return { ok: true, status: "ok", value: undefined };
+  }
+  if (value === null) {
+    return { ok: true, status: "ok", value: null };
+  }
+  if (typeof value !== "string" || value.length < minLength || value.length > maxLength) {
+    return fail(schemaError(path, "string_length"));
+  }
+  return { ok: true, status: "ok", value };
+}
+
+/** Optional nullable non-negative safe integer: absent stays undefined. */
+function optionalNullableInteger(
+  record: Record<string, unknown>,
+  key: string,
+  path: string,
+  min: number
+): Result<number | null | undefined, ErrorEnvelope> {
+  const value = record[key];
+  if (value === undefined) {
+    return { ok: true, status: "ok", value: undefined };
+  }
+  if (value === null) {
+    return { ok: true, status: "ok", value: null };
+  }
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min) {
+    return fail(schemaError(path, "safe_integer_range"));
   }
   return { ok: true, status: "ok", value };
 }
@@ -1081,6 +1135,8 @@ function validatePayload(value: unknown, options: ValidationOptions): Result<Dra
       if (new TextEncoder().encode(canonicalJsonText(args)).byteLength > MAX_TOOL_ARGUMENTS_BYTES) {
         return fail(tooLarge("payload.arguments_json", MAX_TOOL_ARGUMENTS_BYTES));
       }
+      const cwd = optionalNullableString(value, "cwd", "payload.cwd");
+      if (!cwd.ok) return cwd;
       return {
         ok: true,
         status: "ok",
@@ -1088,7 +1144,8 @@ function validatePayload(value: unknown, options: ValidationOptions): Result<Dra
           kind: "tool.call",
           tool_call_id: toolCallId.value,
           tool_name: toolName.value,
-          arguments_json: args
+          arguments_json: args,
+          ...(cwd.value === undefined ? {} : { cwd: cwd.value })
         }
       };
     }
@@ -1103,6 +1160,8 @@ function validatePayload(value: unknown, options: ValidationOptions): Result<Dra
       if (!status.ok) return status;
       const content = validateContentUpload(value["content"], "payload.content");
       if (!content.ok) return content;
+      const exitCode = optionalNullableInteger(value, "exit_code", "payload.exit_code", 0);
+      if (!exitCode.ok) return exitCode;
       return {
         ok: true,
         status: "ok",
@@ -1110,7 +1169,8 @@ function validatePayload(value: unknown, options: ValidationOptions): Result<Dra
           kind: "tool.result",
           tool_call_id: toolCallId.value,
           status: status.value,
-          content: content.value
+          content: content.value,
+          ...(exitCode.value === undefined ? {} : { exit_code: exitCode.value })
         }
       };
     }
@@ -2742,6 +2802,12 @@ interface ProjectionInput {
   readonly parent_input_id: Id<"input"> | null;
   readonly content: StoredContent | null;
   readonly content_relative_path: string | null;
+  /** Kernel-private source-context snapshot registered in the same txn. */
+  readonly context_blob: {
+    readonly hash: Hash;
+    readonly byte_length: number;
+    readonly relative_path: string;
+  } | null;
   readonly payload_text: string;
   readonly payload_hash: Hash;
   readonly received_at: number;
@@ -2987,6 +3053,36 @@ function projectEvent(tx: Tx, input: ProjectionInput): void {
       source_ref: input.content.content_ref,
       now: input.now
     });
+    if (input.context_blob !== null) {
+      tx.prepare(
+        `INSERT INTO blob (
+           blob_hash, byte_length, relative_path, state, verified_at, created_at,
+           deleted_at, deletion_reason
+         ) VALUES (
+           :blob_hash, :byte_length, :relative_path, 'present', :now, :now, NULL, NULL
+         )
+         ON CONFLICT(blob_hash) DO UPDATE SET
+           state = 'present',
+           verified_at = excluded.verified_at,
+           deleted_at = NULL,
+           deletion_reason = NULL`
+      ).run({
+        blob_hash: input.context_blob.hash,
+        byte_length: input.context_blob.byte_length,
+        relative_path: input.context_blob.relative_path,
+        now: input.now
+      });
+      tx.prepare(
+        `INSERT INTO blob_ref (blob_hash, owner_type, owner_id, source_ref, created_at)
+         VALUES (:blob_hash, 'event', :owner_id, :source_ref, :now)
+         ON CONFLICT(blob_hash, owner_type, owner_id) DO NOTHING`
+      ).run({
+        blob_hash: input.context_blob.hash,
+        owner_id: input.event_id,
+        source_ref: `blob://${input.context_blob.hash}#bytes=0-${String(input.context_blob.byte_length)}`,
+        now: input.now
+      });
+    }
     tx.prepare(
       `INSERT INTO blob_ref (blob_hash, owner_type, owner_id, source_ref, created_at)
        VALUES (:blob_hash, 'journal', :owner_id, :source_ref, :now)
@@ -3006,14 +3102,15 @@ function projectEvent(tx: Tx, input: ProjectionInput): void {
        trigger_depth, host_id, config_space, session_id, task_id, branch_id, input_id,
        run_id, input_epoch, goal_version, config_version, watermark, source_seq,
        correlation_id, parent_event_id, call_id, content_ref, content_hash, content_bytes,
-       payload_hash, payload_text
+       payload_hash, payload_text, native_event_id
      ) VALUES (
        :event_id, :event_key, :commit_seq, :journal_id, :event_type, :occurred_at,
        :received_at, :origin, :origin_basis, :human_attestation_json, :trigger_axis,
        :trigger_root_event_id, :trigger_depth, :host_id, :config_space, :session_id,
        :task_id, :branch_id, :input_id, :run_id, :input_epoch, :goal_version,
        :config_version, :watermark, :source_seq, :correlation_id, :parent_event_id,
-       NULL, :content_ref, :content_hash, :content_bytes, :payload_hash, :payload_text
+       NULL, :content_ref, :content_hash, :content_bytes, :payload_hash, :payload_text,
+       :native_event_id
      )`
   ).run({
     event_id: input.event_id,
@@ -3052,7 +3149,8 @@ function projectEvent(tx: Tx, input: ProjectionInput): void {
     content_hash: input.content === null ? null : input.content.content_hash,
     content_bytes: input.content === null ? null : input.content.byte_length,
     payload_hash: input.payload_hash,
-    payload_text: input.payload_text
+    payload_text: input.payload_text,
+    native_event_id: draft.native_event_id ?? null
   });
 
   if (input.is_new_input) {
@@ -3081,6 +3179,40 @@ interface EventPlan {
   readonly watermark: number;
   readonly is_new_input: boolean;
   readonly is_retry: boolean;
+}
+
+/**
+ * Synchronous pre-append CurrentAuth check for a prepared host source context.
+ * A ready that lands during the awaits must not let this append use the old
+ * attempt. The nonce and cwd stay in memory; they are never serialized.
+ */
+function preparedAuthStillCurrent(
+  connection: SqliteConnection,
+  prepared: PreparedHostSourceContextInput,
+  now: number
+): boolean {
+  const row = connection
+    .prepare<SqlRow>(
+      `SELECT session_nonce, pid, started_at, working_directory, registration_hash,
+              artifact_hash, config_hash, state, lease_expires_at
+         FROM host_runtime_session WHERE session_id = :session_id`
+    )
+    .get({ session_id: prepared.auth_session.session_id });
+  if (row === undefined) return false;
+  const expected = prepared.expected;
+  const lease = row["lease_expires_at"];
+  return (
+    row["state"] === "ready" &&
+    row["session_nonce"] === expected.session_nonce &&
+    row["pid"] === expected.pid &&
+    row["started_at"] === expected.started_at &&
+    row["working_directory"] === expected.working_directory &&
+    row["registration_hash"] === expected.registration_hash &&
+    row["artifact_hash"] === expected.artifact_hash &&
+    row["config_hash"] === expected.config_hash &&
+    typeof lease === "number" &&
+    lease > now
+  );
 }
 
 export function createEventIngestHandler(deps: EventIngestDeps): IpcHandler<"event.ingest"> {
@@ -3114,6 +3246,10 @@ export function createEventIngestHandler(deps: EventIngestDeps): IpcHandler<"eve
   }
 
   return async (context): Promise<Result<IngestReceipt, ErrorEnvelope>> => {
+    const preparedContext =
+      deps.private_prepared_contexts === undefined
+        ? null
+        : deps.private_prepared_contexts.get(context) ?? null;
     if (context.signal.aborted) {
       return fail(cancelled());
     }
@@ -3487,6 +3623,43 @@ export function createEventIngestHandler(deps: EventIngestDeps): IpcHandler<"eve
         event_hash: canonicalHash(envelope),
         blob_hashes: content === null ? [] : [content.content_hash]
       };
+      let committedBody = body;
+      let contextBlob: {
+          readonly hash: Hash;
+          readonly byte_length: number;
+          readonly relative_path: string;
+        } | null = null;
+      if (preparedContext !== null) {
+        // Synchronous CurrentAuth check: no await between this and append.
+        if (!preparedAuthStillCurrent(deps.connection, preparedContext, deps.now())) {
+          return fail(internalError("kernel.event_ingest_prepared_context_session_changed"));
+        }
+        const snapshot = finalizeHostSourceContext(preparedContext, {
+          event_id: eventId,
+          event_key: eventKey,
+          event_hash: body.event_hash
+        });
+        const validated = parseHostSourceContext(toJsonValue(snapshot));
+        if (!validated.ok) {
+          return fail(validated.error);
+        }
+        const bytes = new TextEncoder().encode(
+          canonicalJsonText(toJsonValue(validated.value))
+        );
+        const stored = deps.blob_store.putSync(bytes);
+        if (!stored.ok) {
+          return { ok: false, status: stored.status, error: stored.error };
+        }
+        contextBlob = {
+          hash: stored.value.hash,
+          byte_length: stored.value.byte_length,
+          relative_path: stored.value.relative_path
+        };
+        const blobHashes = [...new Set<Hash>([...body.blob_hashes, stored.value.hash])].sort(
+          compareUtf8
+        );
+        committedBody = { ...body, blob_hashes: blobHashes };
+      }
 
       const projection: ProjectionInput = {
         draft,
@@ -3504,6 +3677,7 @@ export function createEventIngestHandler(deps: EventIngestDeps): IpcHandler<"eve
         parent_input_id: plan.parent_input_id,
         content,
         content_relative_path: contentRelativePath,
+        context_blob: contextBlob,
         payload_text: payloadText,
         payload_hash: payloadHash.value,
         received_at: receivedAt,
@@ -3520,7 +3694,7 @@ export function createEventIngestHandler(deps: EventIngestDeps): IpcHandler<"eve
       // queue, letting another writer allocate the planned sequence and making
       // the durable header (N+1) disagree with the hashed envelope (N).
       const outcome = committer.commitSync(
-        body,
+        committedBody,
         (tx, receipt) => {
           // The committer refuses to append when the shared counter moved, so
           // this is a defensive check that never fires; if it does, the frame

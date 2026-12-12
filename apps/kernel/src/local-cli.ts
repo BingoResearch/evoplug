@@ -16,20 +16,24 @@ import { existsSync, readFileSync } from "node:fs";
 import {
   chmod,
   cp,
+  lstat,
   mkdir,
   open,
   readFile,
   readdir,
+  realpath,
   rename,
   rm,
   rmdir,
   stat,
   unlink
 } from "node:fs/promises";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
-import { pathToFileURL } from "node:url";
-import { type ErrorEnvelope, type FailureStatus, type Hash, type JsonValue, type Result } from "@evoplug/core";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { type ErrorEnvelope, type FailureStatus, type Hash, type HostId, type JsonValue, type Result } from "@evoplug/core";
 import { canonicalHash, canonicalJsonText, err, hashBytes, isHash, makeErrorEnvelope, newId, ok, systemClock, toJsonValue } from "@evoplug/core";
+import { PRODUCT_VERSION } from "@evoplug/core";
+export { PRODUCT_VERSION };
 import type { HostInstallApprovalPort, HostMode } from "@evoplug/core/host";
 import { createOriginProofPort } from "@evoplug/core/host";
 import {
@@ -50,7 +54,7 @@ import {
   createHostStateRowAppendAdapter,
   createRuntimeProbeProducer,
   createSourceRefPort,
-  resolveFeatureConfig,
+  shouldProbeOnAttach,
   createInstallApprovalConsumeHandler,
   createInstallApprovalGetHandler,
   createReviewService,
@@ -74,10 +78,19 @@ import {
   revokeManagedRootsForHost,
   createDefaultEvidenceWriter,
   provisionJevBinding,
+  JEV_CREDENTIAL_REF,
+  readJevConfigurationState,
+  writeJevSecret,
+  FEATURE_FLAGS,
+  PRODUCT_DEFAULT_FEATURE_FLAGS,
+  OPTIONAL_FEATURE_FLAGS,
+  isFeatureFlag,
   createSqliteHomeDatabasePort,
   createSqliteStatusPort,
   buildSystemStatus,
   activateStandingEgressPolicy,
+  activeStandingEgressPolicyVersions,
+  restoreStandingEgressPolicyActivation,
   resolveGenerationEgressPolicy,
   createTestModeMarker,
   detachHost,
@@ -90,11 +103,15 @@ import {
   initializeHome,
   internalError,
   kernelError,
+  kernelLockPath,
+  isProcessAlive,
+  isWriterLockLive,
   oldHomeError,
   parseConfigText,
   readConfigFile,
   readInitCompleteMarker,
   readTestModeMarker,
+  readWriterLock,
   revokeHostRuntimeSessions,
   testModeRequiresAllowEnv,
   writeFileAtomicDurable
@@ -104,6 +121,7 @@ import type {
   GrantIssueRequest,
   GrantRevokeRequest,
   EvoplugConfig,
+  FeatureFlag,
   ReviewBackendPricing,
   HostAttachDeps,
   InitCompleteMarker,
@@ -131,20 +149,27 @@ import {
 } from "@evoplug/storage";
 import type { SqliteConnection } from "@evoplug/storage";
 import type { SqlRow } from "@evoplug/storage";
-import { IpcClient } from "@evoplug/ipc";
+import { IpcClient, isHostAttachProbeControl, type IpcResult } from "@evoplug/ipc";
 import { runServe } from "./main.js";
-import { attachDefaults, createHostAdapterRegistry, createPackagedGenerationRegistry, createProbeBindingDeclarationPort } from "./host-registry.js";
+import { attachDefaults, createHostAdapterRegistry, createPackagedGenerationRegistry, createProbeBindingDeclarationPort, setupDefaults } from "./host-registry.js";
 import { HOST_COMPATIBILITY, isVersionInRange, readHostVersion } from "./host-version.js";
 import {
   clearHostEnvironment,
   loadHostEnvironment,
   persistHostEnvironment,
   snapshotHostEnvironment,
-  withCredentialEnv
+  withHostCredentials
 } from "./host-environment.js";
 import { resolveGenerationExecutable } from "./review-generation.js";
 import { attachedHosts, runGenerationProbe } from "./generation-probe.js";
-import { buildJevInputWithProbe, parseLimitsOptions, validateCredentialEnv } from "./configure-input.js";
+import {
+  addJevRouteHint,
+  buildJevInputWithProbe,
+  parseLimitsOptions,
+  validateCredentialEnv,
+  type JevWireOption
+} from "./configure-input.js";
+import { runJevSelfCheck } from "./jev-self-check.js";
 import {
   mirrorOpenCodePluginDir,
   removeOpenCodePluginMirror,
@@ -175,7 +200,6 @@ function authDenied(rule: string, detailsPath = "authorization"): ErrorEnvelope 
 
 export const LOCAL_CLI_REQUEST_SCHEMA: "rsi.local_cli_request/1" = "rsi.local_cli_request/1";
 export const LOCAL_CLI_RESULT_SCHEMA: "rsi.local_cli_result/1" = "rsi.local_cli_result/1";
-export const PRODUCT_VERSION = "0.1.0-alpha.1";
 
 export const EXIT_OK = 0;
 export const EXIT_FAILED = 1;
@@ -256,6 +280,7 @@ void unsupported;
 
 const INPUT_CODES: ReadonlySet<string> = new Set([
   "E_SCHEMA",
+  "E_CLI_UNKNOWN_COMMAND",
   "E_EGRESS_REQUEST_PREIMAGE",
   "E_EGRESS_REQUEST_INVALID"
 ]);
@@ -780,7 +805,13 @@ async function runSkillsResolve(request: LocalCliRequest): Promise<LocalCliOutco
         write_state: resolved.value.write_state ?? null,
         three_way_diff_ref: resolved.value.three_way_diff_ref ?? null,
         three_way_diff: resolved.value.three_way_diff ?? null,
-        options: [...(resolved.value.options ?? [])]
+        options: [...(resolved.value.options ?? [])],
+        ...(resolved.value.status === "pending_manual_merge"
+          ? {
+              notice:
+                "本版不落地三方合并：请先执行 evolve skills disable <id>，再手工处理冲突文件。"
+            }
+          : {})
       },
       resolved.value.status === "pending_manual_merge" ? EXIT_DEGRADED : EXIT_OK
     );
@@ -1642,6 +1673,19 @@ async function runJevProvisionInput(
 /* G9 user-facing configure commands                                  */
 /* ------------------------------------------------------------------ */
 
+function parseWireOption(request: LocalCliRequest): Result<JevWireOption | undefined, ErrorEnvelope> {
+  const raw = stringOption(request, "wire");
+  if (raw === null) return ok(undefined);
+  if (raw !== "feedback_json") {
+    return {
+      ok: false,
+      status: "rejected",
+      error: fieldError("--wire", "feedback_json_only")
+    };
+  }
+  return ok("feedback_json");
+}
+
 async function runConfigureJev(request: LocalCliRequest): Promise<LocalCliOutcome> {
   const credentialEnv = validateCredentialEnv(stringOption(request, "credential-env"));
   if (!credentialEnv.ok) {
@@ -1654,6 +1698,8 @@ async function runConfigureJev(request: LocalCliRequest): Promise<LocalCliOutcom
   if (!limits.ok) {
     return failure(limits.status, limits.error, EXIT_USAGE);
   }
+  const wire = parseWireOption(request);
+  if (!wire.ok) return failure(wire.status, wire.error, EXIT_USAGE);
   const credential = process.env[credentialEnv.value];
   const input = await buildJevInputWithProbe({
     endpoint: stringOption(request, "endpoint"),
@@ -1661,12 +1707,15 @@ async function runConfigureJev(request: LocalCliRequest): Promise<LocalCliOutcom
     credentialEnv: credentialEnv.value,
     limits: limits.value,
     skip_probe: flagOption(request, "skip-probe"),
+    ...(wire.value === undefined ? {} : { wire: wire.value }),
     ...(credential === undefined ? {} : { credential })
   });
   if (!input.ok) {
-    return failure(input.status, input.error, EXIT_USAGE);
+    // A path-shaped refusal is the most likely user mistake; make the two
+    // supported surfaces visible instead of only naming the failing field.
+    return failure(input.status, addJevRouteHint(input.error), EXIT_USAGE);
   }
-  return runJevProvisionInput(
+  const persisted = await runJevProvisionInput(
     request,
     { profile: input.value.profile, capability: input.value.capability },
     "configure jev",
@@ -1675,6 +1724,20 @@ async function runConfigureJev(request: LocalCliRequest): Promise<LocalCliOutcom
       warnings: input.value.warnings
     }
   );
+  if (!persisted.ok) return persisted;
+  const endpoint = stringOption(request, "endpoint");
+  const model = stringOption(request, "model");
+  if (endpoint === null || model === null) return persisted;
+  const selfCheck = await runJevSelfCheck({
+    endpoint,
+    model,
+    credential: credential ?? null,
+    ...(wire.value === undefined ? {} : { wire: wire.value })
+  });
+  return success({
+    ...(persisted.value as Record<string, unknown>),
+    self_check: selfCheck
+  } as unknown as JsonValue);
 }
 
 function parseGenerationPricing(
@@ -1747,10 +1810,14 @@ async function runConfigureGeneration(request: LocalCliRequest): Promise<LocalCl
       EXIT_USAGE
     );
   }
-  const credentialEnv = validateCredentialEnv(stringOption(request, "credential-env"));
-  if (!credentialEnv.ok) {
+  const credentialEnvRaw = stringOption(request, "credential-env");
+  const credentialEnv = credentialEnvRaw === null
+    ? null
+    : validateCredentialEnv(credentialEnvRaw);
+  if (credentialEnv !== null && !credentialEnv.ok) {
     return failure(credentialEnv.status, credentialEnv.error, EXIT_USAGE);
   }
+  const credentialEnvValue = credentialEnv === null ? null : credentialEnv.value;
   const pricing = parseGenerationPricing(request);
   if (!pricing.ok) {
     return failure("rejected", pricing.error, EXIT_USAGE);
@@ -1798,7 +1865,7 @@ async function runConfigureGeneration(request: LocalCliRequest): Promise<LocalCl
     review_backend: {
       enabled: true,
       backend_id: host,
-      secret_ref: `env:${credentialEnv.value}`,
+      secret_ref: credentialEnvValue === null ? null : `env:${credentialEnvValue}`,
       ...(model === null ? {} : { model }),
       ...(nextPricing === undefined ? {} : { pricing: nextPricing })
     }
@@ -1846,7 +1913,7 @@ async function runConfigureGeneration(request: LocalCliRequest): Promise<LocalCl
             mode: String(registration.mode),
             config_space: String(registration.config_space),
             host_env: loadHostEnvironment(request.home, host) ?? {},
-            ...(credentialEnv.value.length === 0 ? {} : { credential_env: credentialEnv.value }),
+            ...(credentialEnvValue === null || credentialEnvValue.length === 0 ? {} : { credential_env: credentialEnvValue }),
             ...(nextPricing === undefined ? {} : { pricing: nextPricing }),
             now: () => Date.now()
           });
@@ -1897,8 +1964,509 @@ async function runConfigureShow(request: LocalCliRequest): Promise<LocalCliOutco
 }
 
 /* ------------------------------------------------------------------ */
-/* status (local read-only fallback, G2)                              */
+/* setup                                                              */
 /* ------------------------------------------------------------------ */
+
+/**
+ * True when a write lost the single-writer lock to a live process. Only this
+ * shape carries an actionable "who holds it" diagnostic; every other conflict
+ * keeps its generic category advice.
+ */
+function isKernelLockConflict(error: ErrorEnvelope): boolean {
+  return (
+    error.code === "E_CONFLICT" &&
+    error.details.kind === "field" &&
+    error.details.path === "kernel.lock" &&
+    error.details.rule.startsWith("already_held")
+  );
+}
+
+/**
+ * Adds the lock holder's pid to the envelope. The human renderer keys off the
+ * `already_held:pid=<n>` rule to print the stop command; the local bridge
+ * cannot reach the running kernel's IPC, so this is the only place the pid is
+ * observable.
+ */
+async function withLockHolderOutcome(
+  home: string,
+  outcome: LocalCliOutcome
+): Promise<LocalCliOutcome> {
+  if (outcome.ok || !isKernelLockConflict(outcome.error)) return outcome;
+  const record = await readWriterLock(kernelLockPath(home));
+  const rule = record === null ? "already_held" : `already_held:pid=${String(record.pid)}`;
+  return failure(
+    outcome.status,
+    {
+      ...outcome.error,
+      stage: "setup_jev_lock",
+      details: { kind: "field", path: "kernel.lock", rule }
+    },
+    outcome.exit_code,
+    outcome.diagnostic
+  );
+}
+
+/** A self-check gates the write only when it actually reached the provider. */
+function jevSelfCheckSucceeded(value: JsonValue): boolean {
+  return isRecord(value) && value["status"] === "ok";
+}
+
+/**
+ * Handles `setup jev` while `serve` owns the writer lock. The caller may still
+ * hold the stdin key in memory and has not written `secrets/jev.key` yet, so
+ * only the profile, capability and probe evidence cross IPC; the request
+ * carries `credential_ref`, never the key. The caller also asks the server to
+ * skip its own self-check when it holds the key: the server cannot see stdin
+ * and must not fall back to the previous key file at a changed endpoint.
+ * Returns null when no kernel endpoint was ever published, so the caller takes
+ * the lock locally as before.
+ */
+async function runJevProvisionViaServe(input: {
+  readonly request: LocalCliRequest;
+  readonly profile: JevProvisioningInput["profile"];
+  readonly capability: JevProvisioningInput["capability"];
+  readonly evidence_bytes: Uint8Array | null;
+  readonly warnings: readonly string[];
+  readonly skip_self_check: boolean;
+}): Promise<LocalCliOutcome | null> {
+  const endpointPath = join(input.request.home, "runtime", "endpoint.json");
+  const connect = (): ReturnType<typeof IpcClient.connect> =>
+    IpcClient.connect({
+      evoplug_home: input.request.home,
+      client_id: newId("adp"),
+      client_kind: "cli",
+      product_version: PRODUCT_VERSION,
+      connect_timeout_ms: 1000
+    });
+  let client = await connect();
+  for (let attempt = 0; attempt < 10 && !client.ok && existsSync(endpointPath); attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    client = await connect();
+  }
+  if (!client.ok) {
+    if (existsSync(endpointPath)) {
+      // The endpoint exists but no client can reach it. If a live process still
+      // holds the writer lock (a wedged kernel), report that instead of a
+      // generic IPC failure: it is the actionable cause.
+      const holder = await readWriterLock(kernelLockPath(input.request.home));
+      if (holder !== null && isProcessAlive(holder.pid)) {
+        return failure(
+          "conflict",
+          kernelError("E_CONFLICT", {
+            details: {
+              kind: "field",
+              path: "kernel.lock",
+              rule: `already_held:pid=${String(holder.pid)}`
+            }
+          }),
+          EXIT_CONFLICT
+        );
+      }
+      // A stale endpoint and a dead lock holder: the local writer reclaims it.
+      return null;
+    }
+    return null;
+  }
+  try {
+    const result = await client.value.request(
+      "jev.provision.execute",
+      {
+        profile: toJsonValue(input.profile),
+        capability: toJsonValue(input.capability),
+        evidence_bytes_base64: input.evidence_bytes === null
+          ? null
+          : Buffer.from(input.evidence_bytes).toString("base64"),
+        warnings: [...input.warnings],
+        skip_self_check: input.skip_self_check
+      },
+      { idempotency_key: newId("ipc"), deadline_ms: 300_000 }
+    );
+    if (!result.ok) {
+      return failure(result.status, result.error, exitCodeForFailure(result.status, result.error));
+    }
+    return success(result.value);
+  } finally {
+    client.value.close();
+  }
+}
+
+async function runSetupJev(request: LocalCliRequest): Promise<LocalCliOutcome> {
+  const endpoint = stringOption(request, "jev-endpoint");
+  const model = stringOption(request, "jev-model");
+  if (endpoint === null || endpoint.length === 0) return missingOption("jev-endpoint");
+  if (model === null || model.length === 0) return missingOption("jev-model");
+  const key = stringOption(request, "jev-key-stdin");
+  const credentialEnvRaw = stringOption(request, "credential-env");
+  if (key !== null && credentialEnvRaw !== null) {
+    return failure(
+      "rejected",
+      fieldError("--jev-key-stdin", "choose_one_credential_source"),
+      EXIT_USAGE
+    );
+  }
+  if (key === null && credentialEnvRaw === null) {
+    return failure(
+      "rejected",
+      fieldError("--jev-key-stdin", "missing_credential_source"),
+      EXIT_USAGE
+    );
+  }
+  let credentialEnv: string | null = null;
+  if (credentialEnvRaw !== null) {
+    const validated = validateCredentialEnv(credentialEnvRaw);
+    if (!validated.ok) {
+      return failure(validated.status, validated.error, EXIT_USAGE);
+    }
+    credentialEnv = validated.value;
+  }
+  const limits = parseLimitsOptions(
+    stringOption(request, "request-max-tokens"),
+    stringOption(request, "question-max-tokens")
+  );
+  if (!limits.ok) {
+    return failure(limits.status, limits.error, EXIT_USAGE);
+  }
+  const wire = parseWireOption(request);
+  if (!wire.ok) return failure(wire.status, wire.error, EXIT_USAGE);
+  const credential = key ?? (credentialEnv === null ? null : (process.env[credentialEnv] ?? null));
+  const input = await buildJevInputWithProbe({
+    endpoint,
+    model,
+    // The placeholder is replaced below; it only satisfies the builder's
+    // `env:` spelling before the real reference is known.
+    credentialEnv: credentialEnv ?? "JEV_KEY",
+    limits: limits.value,
+    skip_probe: flagOption(request, "skip-probe"),
+    ...(wire.value === undefined ? {} : { wire: wire.value }),
+    ...(credential === null ? {} : { credential })
+  });
+  if (!input.ok) {
+    return failure(input.status, addJevRouteHint(input.error), EXIT_USAGE);
+  }
+  const marker = await readInitCompleteMarker(request.home);
+  if (!marker.ok) return failure(marker.status, marker.error, ioExit(marker.status, marker.error));
+  if (marker.value === null) {
+    return failure("rejected", kernelError("E_HOME_INCOMPATIBLE", {
+      details: { kind: "version", expected: "initialized_home", actual: "missing_init_complete" }
+    }), EXIT_UNAVAILABLE);
+  }
+  const credentialRef = key !== null ? JEV_CREDENTIAL_REF : `env:${credentialEnv ?? ""}`;
+  const provisioningInput = {
+    profile: { ...input.value.profile, credential_ref: credentialRef },
+    capability: input.value.capability
+  };
+
+  // A stdin key stays in memory until the endpoint accepts it. Running the
+  // self-check first means a rejected key never replaces secrets/jev.key and
+  // never leaves a profile that points at it.
+  const keySelfCheck = key === null
+    ? null
+    : await runJevSelfCheck({
+        endpoint,
+        model,
+        credential: key,
+        ...(wire.value === undefined ? {} : { wire: wire.value })
+      });
+  if (keySelfCheck !== null && !jevSelfCheckSucceeded(keySelfCheck)) {
+    return success({
+      status: "self_check_failed",
+      credential_ref: credentialRef,
+      credential_kind: "secret",
+      self_check: keySelfCheck
+    } as unknown as JsonValue);
+  }
+
+  const viaServe = await runJevProvisionViaServe({
+    request,
+    profile: provisioningInput.profile,
+    capability: provisioningInput.capability,
+    evidence_bytes: input.value.evidence_bytes,
+    warnings: input.value.warnings,
+    skip_self_check: key !== null
+  });
+  if (viaServe !== null) {
+    if (!viaServe.ok) return viaServe;
+    let selfCheck: unknown;
+    if (key !== null) {
+      const written = await writeJevSecret(request.home, key);
+      if (!written.ok) {
+        return failure(written.status, written.error, exitCodeForFailure(written.status, written.error));
+      }
+      // The pre-provision check above already used this exact value; the
+      // server skipped its own check because it cannot see stdin.
+      selfCheck = keySelfCheck;
+    } else {
+      const servedCheck = (viaServe.value as Record<string, unknown>)["self_check"];
+      // The server resolves an env credential from its own environment; when
+      // it cannot, the caller still has the value and runs the check itself.
+      const servedSkipped = !isRecord(servedCheck) || servedCheck["status"] === "skipped";
+      selfCheck = servedSkipped && credential !== null && credential.length > 0
+        ? await runJevSelfCheck({
+            endpoint,
+            model,
+            credential,
+            ...(wire.value === undefined ? {} : { wire: wire.value })
+          })
+        : servedCheck;
+    }
+    return success({
+      ...(viaServe.value as Record<string, unknown>),
+      credential_ref: credentialRef,
+      credential_kind: key !== null ? "secret" : "env",
+      self_check: selfCheck
+    } as unknown as JsonValue);
+  }
+  const persisted = await runJevProvisionInput(
+    request,
+    provisioningInput,
+    "setup jev",
+    {
+      evidence_bytes: input.value.evidence_bytes,
+      warnings: input.value.warnings
+    }
+  );
+  if (!persisted.ok) return withLockHolderOutcome(request.home, persisted);
+  if (key !== null) {
+    // Provisioning has committed; only now may the new key replace the old
+    // one. A provisioning failure above leaves the previous file untouched.
+    const written = await writeJevSecret(request.home, key);
+    if (!written.ok) {
+      return failure(written.status, written.error, exitCodeForFailure(written.status, written.error));
+    }
+  }
+  const selfCheck = keySelfCheck ?? await runJevSelfCheck({
+    endpoint,
+    model,
+    credential,
+    ...(wire.value === undefined ? {} : { wire: wire.value })
+  });
+  const base = persisted.value as Record<string, unknown>;
+  return success({
+    ...base,
+    credential_ref: credentialRef,
+    credential_kind: key !== null ? "secret" : "env",
+    self_check: selfCheck
+  } as unknown as JsonValue);
+}
+
+async function runSetup(request: LocalCliRequest): Promise<LocalCliOutcome> {
+  const target = request.positionals[0];
+  if (target === undefined || target.length === 0) {
+    return missingOption("host");
+  }
+  if (target === "jev") {
+    return runSetupJev(request);
+  }
+  const defaults = setupDefaults(target);
+  if (defaults === null) {
+    return failure("rejected", fieldError("host", "unknown_host"), EXIT_USAGE);
+  }
+  const initialized = await runInit(request);
+  if (!initialized.ok) return initialized;
+  // `attach` keeps each adapter's declared default mode; the user-facing
+  // `setup` entry registers a TUI host as interactive so the native
+  // confirmation dialog is enabled on the first session.
+  const options: Record<string, LocalCliOptionValue> = { ...request.options };
+  if (typeof options["mode"] !== "string" || options["mode"].length === 0) {
+    options["mode"] = defaults.mode;
+  }
+  const attached = await runHostAttach({ ...request, options }, "attach");
+  if (!attached.ok) return attached;
+  // The CLI prompts for Jev (or applies `--yes` defaults) before invoking the
+  // bridge and forwards the answers as the same flags `setup jev` accepts.
+  const jevRequested =
+    stringOption(request, "jev-endpoint") !== null ||
+    stringOption(request, "jev-model") !== null ||
+    stringOption(request, "jev-key-stdin") !== null ||
+    stringOption(request, "credential-env") !== null;
+  let jevSetup: unknown = undefined;
+  if (jevRequested && !flagOption(request, "skip-jev")) {
+    const configured = await runSetupJev(request);
+    if (!configured.ok) return configured;
+    jevSetup = configured.value;
+  }
+  const jev = await readJevConfigurationState(request.home);
+  const jevHint = jevStatusHint(jev);
+  const base = attached.value as Record<string, unknown>;
+  return success({
+    ...base,
+    status: "ready",
+    host: target,
+    init: initialized.value,
+    ...(jevSetup === undefined ? {} : { jev_setup: jevSetup }),
+    jev: {
+      ...jev,
+      ...(jevHint === undefined ? {} : { hint: jevHint })
+    }
+  } as unknown as JsonValue);
+}
+
+/* ------------------------------------------------------------------ */
+/* features                                                           */
+/* ------------------------------------------------------------------ */
+
+export async function runFeaturesList(request: LocalCliRequest): Promise<LocalCliOutcome> {
+  const config = await readConfigFile(request.home);
+  if (!config.ok) return failure(config.status, config.error, ioExit(config.status, config.error));
+  const configured = config.value.features;
+  const enabled = new Set<string>(configured ?? PRODUCT_DEFAULT_FEATURE_FLAGS);
+  const optional = new Set<FeatureFlag>(OPTIONAL_FEATURE_FLAGS);
+  return success({
+    status: "ok",
+    source: configured === undefined ? "product_default" : "config",
+    configured: configured === undefined ? null : [...configured],
+    internal_capabilities: PRODUCT_DEFAULT_FEATURE_FLAGS.map((name) => ({
+      name,
+      enabled: enabled.has(name)
+    })),
+    optional_features: FEATURE_FLAGS
+      .filter((name) => optional.has(name))
+      .map((name) => ({ name, enabled: enabled.has(name) }))
+  } as unknown as JsonValue);
+}
+
+export async function runFeaturesSet(
+  request: LocalCliRequest,
+  enabled: boolean
+): Promise<LocalCliOutcome> {
+  const name = request.positionals[0];
+  if (name === undefined || !isFeatureFlag(name)) {
+    return failure("rejected", fieldError("feature", "unknown_feature"), EXIT_USAGE);
+  }
+  const marker = await readInitCompleteMarker(request.home);
+  if (!marker.ok) return failure(marker.status, marker.error, ioExit(marker.status, marker.error));
+  if (marker.value === null) {
+    return failure("rejected", kernelError("E_HOME_INCOMPATIBLE", {
+      details: { kind: "version", expected: "initialized_home", actual: "missing_init_complete" }
+    }), EXIT_UNAVAILABLE);
+  }
+  const current = await readConfigFile(request.home);
+  if (!current.ok) return failure(current.status, current.error, ioExit(current.status, current.error));
+  const existing = current.value.features ?? PRODUCT_DEFAULT_FEATURE_FLAGS;
+  const set = new Set<string>(existing);
+  if (enabled) set.add(name);
+  else set.delete(name);
+  if (set.size === existing.length && existing.every((flag) => set.has(flag))) {
+    return success({ status: "no_op", feature: name, enabled });
+  }
+  // Keep declared order for the closed set; retain legacy labels after it so
+  // an old home never loses a name this build only ignores.
+  const nextFlags = [
+    ...FEATURE_FLAGS.filter((flag) => set.has(flag)),
+    ...existing.filter((flag) => !isFeatureFlag(flag) && set.has(flag))
+  ];
+  const next = parseConfigText(canonicalConfigJson({
+    ...current.value,
+    features: nextFlags
+  }));
+  if (!next.ok) {
+    return failure(next.status, next.error, exitCodeForFailure(next.status, next.error));
+  }
+  const layout = homeLayout(request.home);
+  const committed = await commitConfigWrite(request, current.value, next.value, layout, marker.value);
+  if (committed.status !== "ok") return committed;
+  return success({
+    ...(committed.value as Record<string, unknown>),
+    feature: name,
+    enabled
+  } as unknown as JsonValue);
+}
+
+
+
+type JevState = Awaited<ReturnType<typeof readJevConfigurationState>>;
+
+/** One hint per status: permission refusal wins over configuration advice. */
+function jevStatusHint(state: JevState): string | undefined {
+  if (state.key_status === "permissions") return state.hint;
+  if (state.credential_kind === "env") return state.hint;
+  if (state.status === "configured") return undefined;
+  return "Jev 未配置：运行 bin/evolve setup jev --jev-endpoint <url> --jev-model <id> --jev-key-stdin，或在宿主里执行 /evoplug jev";
+}
+
+async function runJevStatus(request: LocalCliRequest): Promise<LocalCliOutcome> {
+  const state = await readJevConfigurationState(request.home);
+  const hint = jevStatusHint(state);
+  return success({
+    ...state,
+    ...(hint === undefined ? {} : { hint })
+  } as unknown as JsonValue);
+}
+
+interface HostStatusEntry {
+  readonly host_id: string;
+  readonly config_space: string;
+  readonly host_version: string | null;
+  readonly supported_range: string;
+  readonly version_supported: boolean | null;
+  readonly hint: string | null;
+}
+
+/** Applied host registrations plus the latest runtime version observed. */
+export function readHostStatuses(connection: SqliteConnection): HostStatusEntry[] {
+  const registrations = connection
+    .prepare<{ host_id: string; config_space: string; registration_hash: string }>(
+      `SELECT host_id, config_space, registration_hash
+         FROM adapter_registration
+        WHERE state = 'applied'
+        ORDER BY host_id ASC, config_space ASC`
+    )
+    .all();
+  const out: HostStatusEntry[] = [];
+  for (const registration of registrations) {
+    const range = HOST_COMPATIBILITY[registration.host_id as HostId]?.supported_range ?? "unknown";
+    let hostVersion: string | null = null;
+    try {
+      const row = connection
+        .prepare<{ host_version: string | null }>(
+          `SELECT host_version FROM host_runtime_session
+            WHERE registration_hash = :registration_hash
+            ORDER BY last_seen_at DESC LIMIT 1`
+        )
+        .get({ registration_hash: registration.registration_hash });
+      hostVersion =
+        row !== undefined && typeof row.host_version === "string" && row.host_version.length > 0
+          ? row.host_version
+          : null;
+    } catch {
+      hostVersion = null;
+    }
+    const supported = hostVersion === null
+      ? null
+      : isVersionInRange(hostVersion, range);
+    out.push({
+      host_id: registration.host_id,
+      config_space: registration.config_space,
+      host_version: hostVersion,
+      supported_range: range,
+      version_supported: supported,
+      hint:
+        supported === false
+          ? `宿主版本 ${hostVersion ?? ""} 不在支持区间 ${range}`
+          : supported === null
+            ? `尚未观测到 ${registration.host_id} 的运行时会话版本`
+            : null
+    });
+  }
+  return out;
+}
+
+async function runHostsStatus(request: LocalCliRequest): Promise<LocalCliOutcome> {
+  const opened = openConfiguredConnection(createSqliteDriver(), homeLayout(request.home).db_path, {
+    readOnly: true
+  });
+  if (!opened.ok) {
+    return failure(opened.status, opened.error, ioExit(opened.status, opened.error));
+  }
+  try {
+    return success({
+      schema_version: "rsi.cli_hosts/1",
+      hosts: readHostStatuses(opened.value.connection)
+    } as unknown as JsonValue);
+  } finally {
+    opened.value.connection.close();
+  }
+}
 
 async function runStatusLocal(request: LocalCliRequest): Promise<LocalCliOutcome> {
   const config = await readConfigFile(request.home);
@@ -1924,16 +2492,30 @@ async function runStatusLocal(request: LocalCliRequest): Promise<LocalCliOutcome
     if (!axes.ok) {
       return failure(axes.status, axes.error, ioExit(axes.status, axes.error));
     }
-    return success(toJsonValue(buildSystemStatus({
-      axes: axes.value,
-      ipc: { mode_verified: false, active_connections: 0 }
-    })) as JsonValue);
+    const jevState = await readJevConfigurationState(request.home);
+    const jevHint = jevStatusHint(jevState);
+    return success(toJsonValue({
+      ...buildSystemStatus({
+        axes: axes.value,
+        ipc: { mode_verified: false, active_connections: 0 }
+      }),
+      jev: {
+        ...jevState,
+        ...(jevHint === undefined ? {} : { hint: jevHint })
+      },
+      hosts: readHostStatuses(opened.value.connection)
+    }) as JsonValue);
   } finally {
     opened.value.connection.close();
   }
 }
 
-async function commitConfigWrite(
+/**
+ * Applies a validated config change. The caller must hold the cross-process
+ * writer lock: this writes the config file, the DB config profile and the init
+ * marker, and a concurrent writer would interleave them.
+ */
+async function applyConfigWrite(
   request: LocalCliRequest,
   current: EvoplugConfig,
   next: EvoplugConfig,
@@ -1955,11 +2537,6 @@ async function commitConfigWrite(
       config_version: nextVersion,
       config_hash: nextHash
     });
-  }
-
-  const lock = await acquireWriterLock({ home: request.home, boot_id: newId("ipc") });
-  if (!lock.ok) {
-    return failure(lock.status, lock.error, exitCodeForFailure(lock.status, lock.error));
   }
 
   const rollback = async (): Promise<void> => {
@@ -2029,6 +2606,25 @@ async function commitConfigWrite(
       config_version: nextVersion,
       config_hash: nextHash
     });
+  } catch (error) {
+    await rollback().catch(() => {});
+    throw error;
+  }
+}
+
+async function commitConfigWrite(
+  request: LocalCliRequest,
+  current: EvoplugConfig,
+  next: EvoplugConfig,
+  layout: ReturnType<typeof homeLayout>,
+  markerValue: InitCompleteMarker
+): Promise<LocalCliOutcome> {
+  const lock = await acquireWriterLock({ home: request.home, boot_id: newId("ipc") });
+  if (!lock.ok) {
+    return failure(lock.status, lock.error, exitCodeForFailure(lock.status, lock.error));
+  }
+  try {
+    return await applyConfigWrite(request, current, next, layout, markerValue);
   } finally {
     await lock.value.release();
   }
@@ -2557,6 +3153,9 @@ const HOME_LAYOUT_ENTRIES: ReadonlySet<string> = new Set([
   "config.json.tmp",
   "config.lock",
   "init.complete.json",
+  // `init --test-mode` writes this marker at the home root; a clean purge must
+  // accept it as product-owned state instead of refusing the whole home.
+  "test-mode.json",
   "db",
   "journal",
   "blobs",
@@ -2564,33 +3163,693 @@ const HOME_LAYOUT_ENTRIES: ReadonlySet<string> = new Set([
   "quarantine",
   "backups",
   "logs",
-  "install"
+  "install",
+  // Product-owned trees created after `init`: attach registers the host
+  // environment, the Jev key lives under `secrets/`, confirmation previews
+  // under `previews/`, and the installation index under `host-runtime/`.
+  "host-environment",
+  "host-runtime",
+  "secrets",
+  "previews"
 ]);
 
-async function purgeHome(home: string): Promise<Result<void, ErrorEnvelope>> {
+/* ------------------------------------------------------------------ */
+/* uninstall side effects                                             */
+/* ------------------------------------------------------------------ */
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function waitForExit(pid: number, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!processAlive(pid)) return true;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  return !processAlive(pid);
+}
+
+/**
+ * Confirms that the endpoint socket is served by a live kernel. This is the
+ * fallback identity proof when the writer lock has no process-start token:
+ * sandboxed hosts can deny the `ps` probe, leaving the token empty even though
+ * the endpoint, lock pid, boot_id and started_at agree. A recycled pid cannot
+ * answer on this home's endpoint socket, so a successful `system.describe`
+ * keeps the no-signal-to-a-recycled-pid guarantee.
+ */
+async function confirmServedByLiveKernel(input: {
+  readonly home: string;
+  readonly socket_path: string;
+  readonly token_path: string;
+}): Promise<boolean> {
+  const client = await IpcClient.connect({
+    evoplug_home: input.home,
+    client_id: newId("adp"),
+    client_kind: "cli",
+    product_version: PRODUCT_VERSION,
+    socket_path: input.socket_path,
+    token_path: input.token_path,
+    connect_timeout_ms: 1000,
+    default_deadline_ms: 2000
+  });
+  if (!client.ok) {
+    return false;
+  }
+  try {
+    const described = await client.value.request("system.describe", {}, { deadline_ms: 2000 });
+    return described.ok;
+  } finally {
+    client.value.close();
+  }
+}
+
+/**
+ * Stops the kernel recorded in `runtime/endpoint.json`.
+ *
+ * A pid alone is not authority to signal: the descriptor must also name a
+ * socket that really is a socket directly under this home's `runtime/`
+ * directory. A foreign pid, a forged endpoint or a stale descriptor is never
+ * signalled; the caller decides whether the uninstall can continue.
+ */
+async function stopServeForUninstall(
+  home: string
+): Promise<{ stopped: boolean; pid: number | null; reason: string }> {
+  const runtimeDir = resolve(home, "runtime");
+  const endpointPath = join(runtimeDir, "endpoint.json");
+  let endpointStat;
+  try {
+    endpointStat = await lstat(endpointPath);
+  } catch {
+    return { stopped: false, pid: null, reason: "not_running" };
+  }
+  if (!endpointStat.isFile() || endpointStat.isSymbolicLink()) {
+    return { stopped: false, pid: null, reason: "endpoint_untrusted" };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(await readFile(endpointPath, "utf8"));
+  } catch {
+    return { stopped: false, pid: null, reason: "endpoint_untrusted" };
+  }
+  const pid = isRecord(parsed) ? parsed["pid"] : undefined;
+  const bootId = isRecord(parsed) ? parsed["boot_id"] : undefined;
+  const startedAt = isRecord(parsed) ? parsed["started_at"] : undefined;
+  const recordedSocket = isRecord(parsed) ? parsed["socket_path"] : undefined;
+  const recordedToken = isRecord(parsed) ? parsed["token_path"] : undefined;
+  if (
+    typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0 ||
+    typeof bootId !== "string" || bootId.length === 0 ||
+    typeof startedAt !== "number" || !Number.isSafeInteger(startedAt) ||
+    typeof recordedSocket !== "string" || recordedSocket.length === 0 ||
+    typeof recordedToken !== "string" || recordedToken.length === 0
+  ) {
+    return { stopped: false, pid: null, reason: "endpoint_untrusted" };
+  }
+  const socketPath = resolve(runtimeDir, recordedSocket);
+  const tokenPath = resolve(runtimeDir, recordedToken);
+  if (!isStrictlyInside(runtimeDir, socketPath) || !isStrictlyInside(runtimeDir, tokenPath)) {
+    return { stopped: false, pid, reason: "endpoint_untrusted" };
+  }
+  const homeReal = await realpath(home).catch((): null => null);
+  const runtimeReal = await realpath(runtimeDir).catch((): null => null);
+  const socketParentReal = await realpath(dirname(socketPath)).catch((): null => null);
+  if (homeReal === null || runtimeReal === null || socketParentReal === null) {
+    return { stopped: false, pid, reason: "endpoint_untrusted" };
+  }
+  const socketParentInsideRuntime =
+    socketParentReal === runtimeReal || isStrictlyInside(runtimeReal, socketParentReal);
+  if (!socketParentInsideRuntime || !isStrictlyInside(homeReal, runtimeReal)) {
+    return { stopped: false, pid, reason: "endpoint_untrusted" };
+  }
+  // The endpoint is only actionable when its boot identity agrees with the
+  // writer record. This prevents a recycled pid from receiving SIGTERM. When
+  // the start token is unavailable (sandboxed `ps`), the live endpoint socket
+  // supplies the missing proof before any signal is sent.
+  const writer = await readWriterLock(kernelLockPath(home));
+  const writerMatches = writer !== null &&
+    writer.pid === pid && writer.boot_id === bootId &&
+    writer.started_at === startedAt;
+  if (writer !== null && !writerMatches) {
+    return { stopped: false, pid, reason: "identity_unconfirmed" };
+  }
+  if (writer !== null && writer.process_start_token.length === 0) {
+    const servedByLiveKernel = await confirmServedByLiveKernel({
+      home,
+      socket_path: socketPath,
+      token_path: tokenPath
+    });
+    if (!servedByLiveKernel) {
+      return { stopped: false, pid, reason: "identity_unconfirmed" };
+    }
+  }
+  if (writer === null && processAlive(pid)) {
+    return { stopped: false, pid, reason: "identity_unconfirmed" };
+  }
+  if (writer === null || !isWriterLockLive(writer)) {
+    // Reuse the lock's bounded stale-record reclaim protocol. Only after the
+    // matching dead writer, or a dead process with no lock record, is reclaimed
+    // may its endpoint/socket be removed.
+    const reclaimed = await acquireWriterLock({ home, boot_id: newId("ipc") });
+    if (!reclaimed.ok) {
+      return { stopped: false, pid, reason: "reclaim_failed" };
+    }
+    await reclaimed.value.release();
+    await unlink(socketPath).catch((): void => undefined);
+    await unlink(endpointPath).catch((): void => undefined);
+    return { stopped: false, pid, reason: "reclaimed" };
+  }
+  let socketStat;
+  let tokenStat;
+  try {
+    socketStat = await lstat(socketPath);
+    tokenStat = await lstat(tokenPath);
+  } catch {
+    return { stopped: false, pid, reason: "endpoint_untrusted" };
+  }
+  if (!socketStat.isSocket() || socketStat.isSymbolicLink() || !tokenStat.isFile() || tokenStat.isSymbolicLink()) {
+    return { stopped: false, pid, reason: "endpoint_untrusted" };
+  }
+  try {
+    process.kill(pid, "SIGTERM");
+  } catch {
+    return { stopped: false, pid, reason: "signal_failed" };
+  }
+  const exited = await waitForExit(pid, 5_000);
+  return { stopped: exited, pid, reason: exited ? "stopped" : "timeout" };
+}
+
+/**
+ * A stop that timed out or whose signal could not be delivered leaves a live
+ * writer behind. Every later uninstall step is destructive, so the caller must
+ * abort before detach, manifest removal or purge.
+ */
+function serveStopIsBlocking(reason: string): boolean {
+  return reason !== "not_running" && reason !== "reclaimed" && reason !== "already_exited" && reason !== "stopped";
+}
+
+/**
+ * A read-only inventory that still reports why it could be incomplete. Callers
+ * that delete files must fail closed on `error`; callers that only clean empty
+ * directories may use the partial `value`.
+ */
+interface InventoryRead<T> {
+  readonly value: T;
+  readonly error: ErrorEnvelope | null;
+}
+
+function inventoryQueryError(path: string): ErrorEnvelope {
+  return kernelError("E_IO", {
+    details: { kind: "field", path, rule: "query_failed" }
+  });
+}
+
+/** Hosts with a managed-root row, even when the runtime registration is gone. */
+function managedRootHosts(home: string, filter: string | null): InventoryRead<string[]> {
+  const opened = openHomeDatabase(home);
+  if (!opened.ok) return { value: [], error: opened.error };
+  try {
+    const rows = opened.value
+      .prepare<{ host_id: string }>("SELECT DISTINCT host_id FROM managed_root")
+      .all();
+    return {
+      value: rows
+        .map((row) => row.host_id)
+        .filter((host) => filter === null || host === filter),
+      error: null
+    };
+  } catch {
+    return { value: [], error: inventoryQueryError("db.managed_root") };
+  } finally {
+    opened.value.close();
+  }
+}
+
+interface UninstallHostTarget {
+  readonly host_id: string;
+  readonly mode: string;
+  readonly config_space: string;
+}
+
+function hostsForUninstall(home: string, filter: string | null): InventoryRead<UninstallHostTarget[]> {
+  const opened = openHomeDatabase(home);
+  if (!opened.ok) return { value: [], error: opened.error };
+  try {
+    try {
+      return {
+        value: attachedHosts(opened.value)
+          .filter((entry) => filter === null || entry.host_id === filter)
+          .map((entry) => ({
+            host_id: entry.host_id,
+            mode: entry.mode,
+            config_space: entry.config_space
+          })),
+        error: null
+      };
+    } catch {
+      return { value: [], error: inventoryQueryError("db.adapter_registration") };
+    }
+  } finally {
+    opened.value.close();
+  }
+}
+
+interface AdoptedSkillFile {
+  readonly path: string;
+  readonly expected_hash: string;
+}
+
+/**
+ * Native paths of the attach-time managed roots for the selected hosts. The
+ * uninstall flow reads this before detach removes the registrations.
+ */
+function managedRootPaths(home: string, hosts: readonly string[]): InventoryRead<string[]> {
+  const opened = openHomeDatabase(home);
+  if (!opened.ok) return { value: [], error: opened.error };
+  let error: ErrorEnvelope | null = null;
+  try {
+    const paths: string[] = [];
+    for (const host of hosts) {
+      try {
+        const rows = opened.value
+          .prepare<{ native_root_ref: string | null }>(
+            `SELECT r.native_root_ref
+               FROM managed_root m
+               LEFT JOIN root_registration r ON r.root_id = m.root_id
+              WHERE m.host_id = :host`
+          )
+          .all({ host });
+        for (const row of rows) {
+          if (typeof row.native_root_ref !== "string" || !row.native_root_ref.startsWith("file://")) {
+            continue;
+          }
+          try {
+            paths.push(fileURLToPath(new URL(row.native_root_ref)));
+          } catch {
+            try {
+              paths.push(decodeURIComponent(row.native_root_ref.slice("file://".length)));
+            } catch {
+              // unreadable reference: leave the directory alone
+            }
+          }
+        }
+      } catch {
+        error ??= inventoryQueryError("db.managed_root");
+      }
+    }
+    return { value: [...new Set(paths)], error };
+  } finally {
+    opened.value.close();
+  }
+}
+
+/** True when `candidate` is strictly below `root` (no traversal, no absolute). */
+function isStrictlyInside(root: string, candidate: string): boolean {
+  const rel = relative(root, candidate);
+  return rel.length > 0 && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+/**
+ * Adopted skill files recorded for the hosts being uninstalled.
+ *
+ * Ownership is exact: only `object_type = 'skill'` confirmations count, only
+ * relative target paths resolved inside a `whole_file` skill root are
+ * eligible, and only files still matching the adopted content hash are
+ * removed. Anything else (absolute paths, `..` escapes, managed-block roots)
+ * stays untouched.
+ */
+function adoptedSkillFiles(home: string, hosts: readonly string[]): InventoryRead<AdoptedSkillFile[]> {
+  const opened = openHomeDatabase(home);
+  if (!opened.ok) return { value: [], error: opened.error };
+  let error: ErrorEnvelope | null = null;
+  try {
+    const results = new Map<string, AdoptedSkillFile>();
+    for (const host of hosts) {
+      const roots: string[] = [];
+      try {
+        const rows = opened.value
+          .prepare<{ native_root_ref: string | null }>(
+            `SELECT r.native_root_ref
+               FROM managed_root m
+               LEFT JOIN root_registration r ON r.root_id = m.root_id
+              WHERE m.host_id = :host
+                AND m.write_mode = 'whole_file'`
+          )
+          .all({ host });
+        for (const row of rows) {
+          const ref = row.native_root_ref;
+          if (typeof ref !== "string" || !ref.startsWith("file://")) continue;
+          try {
+            roots.push(fileURLToPath(new URL(ref)));
+          } catch {
+            try {
+              roots.push(decodeURIComponent(ref.slice("file://".length)));
+            } catch {
+              // unreadable reference: leave the directory alone
+            }
+          }
+        }
+      } catch {
+        error ??= inventoryQueryError("db.managed_root");
+        continue;
+      }
+      if (roots.length === 0) continue;
+      let rows: Array<{ target_path: string; candidate_file_hash: string }> = [];
+      try {
+        rows = opened.value
+          .prepare<{ target_path: string; candidate_file_hash: string }>(
+            `SELECT cc.target_path, p.candidate_file_hash
+               FROM candidate_confirmation cc
+               JOIN proposals p ON p.proposal_id = cc.proposal_id
+              WHERE cc.state = 'adopted'
+                AND cc.object_type = 'skill'`
+          )
+          .all();
+      } catch {
+        error ??= inventoryQueryError("db.candidate_confirmation");
+        rows = [];
+      }
+      for (const row of rows) {
+        if (isAbsolute(row.target_path) || row.target_path.includes("\0")) continue;
+        const resolved = roots
+          .map((root) => resolve(root, row.target_path))
+          .find((candidate) => roots.some((root) => isStrictlyInside(root, candidate)));
+        if (resolved === undefined) continue;
+        results.set(resolved, { path: resolved, expected_hash: row.candidate_file_hash });
+      }
+    }
+    return { value: [...results.values()], error };
+  } finally {
+    opened.value.close();
+  }
+}
+
+interface AdoptedSkillRemoval {
+  readonly removed: number;
+  readonly modified: number;
+  readonly missing: number;
+  /** Files kept because their content no longer matches the adopted hash. */
+  readonly refused: readonly { readonly path: string; readonly reason: string }[];
+  /** Empty skill directories removed after their evoplug files went away. */
+  readonly removed_directories: readonly string[];
+  /** Skill directories kept because they still contain user files. */
+  readonly retained_directories: readonly { readonly path: string; readonly entries: number }[];
+}
+
+async function previewAdoptedSkillFiles(
+  files: readonly AdoptedSkillFile[]
+): Promise<AdoptedSkillRemoval> {
+  let removed = 0;
+  let modified = 0;
+  let missing = 0;
+  const refused: Array<{ path: string; reason: string }> = [];
+  for (const file of files) {
+    let bytes: Buffer;
+    try {
+      bytes = await readFile(file.path);
+    } catch {
+      missing += 1;
+      continue;
+    }
+    if (hashBytes(bytes) === file.expected_hash) removed += 1;
+    else {
+      modified += 1;
+      refused.push({ path: file.path, reason: "content_hash_mismatch" });
+    }
+  }
+  return {
+    removed,
+    modified,
+    missing,
+    refused,
+    removed_directories: [],
+    retained_directories: []
+  };
+}
+
+async function removeAdoptedSkillFiles(
+  files: readonly AdoptedSkillFile[],
+  roots: readonly string[]
+): Promise<AdoptedSkillRemoval> {
+  let removed = 0;
+  let modified = 0;
+  let missing = 0;
+  const refused: Array<{ path: string; reason: string }> = [];
+  const seen = new Set<string>();
+  const touchedDirectories = new Set<string>();
+  for (const file of files) {
+    if (seen.has(file.path)) continue;
+    seen.add(file.path);
+    touchedDirectories.add(dirname(file.path));
+    let bytes: Buffer;
+    try {
+      bytes = await readFile(file.path);
+    } catch {
+      missing += 1;
+      continue;
+    }
+    if (hashBytes(bytes) !== file.expected_hash) {
+      modified += 1;
+      refused.push({ path: file.path, reason: "content_hash_mismatch" });
+      continue;
+    }
+    try {
+      await unlink(file.path);
+      removed += 1;
+    } catch {
+      modified += 1;
+      refused.push({ path: file.path, reason: "unlink_failed" });
+    }
+  }
+  // A skill is one directory. Once only evoplug-written files remain, the
+  // empty directory (and empty nested directories) belongs to evoplug too. Any
+  // remaining user entry keeps the directory and is reported.
+  const removedDirectories: string[] = [];
+  const retainedDirectories: Array<{ path: string; entries: number }> = [];
+  const sorted = [...touchedDirectories].sort((left, right) => right.length - left.length);
+  for (const directory of sorted) {
+    let current = directory;
+    for (;;) {
+      let entries: string[];
+      try {
+        entries = await readdir(current);
+      } catch {
+        break;
+      }
+      if (entries.length > 0) {
+        if (current === directory) {
+          retainedDirectories.push({ path: current, entries: entries.length });
+        }
+        break;
+      }
+      try {
+        await rmdir(current);
+        removedDirectories.push(current);
+      } catch {
+        break;
+      }
+      const parent = dirname(current);
+      if (!roots.some((root) => parent === root || parent.startsWith(`${root}${sep}`))) {
+        break;
+      }
+      current = parent;
+    }
+  }
+  // A disabled skill parked in `<root>/.evoplug-disabled/` leaves an empty
+  // stash directory once the file is gone; no host reads it.
+  for (const root of roots) {
+    const stash = join(root, ".evoplug-disabled");
+    try {
+      if ((await readdir(stash)).length === 0) {
+        await rmdir(stash);
+        removedDirectories.push(stash);
+      }
+    } catch {
+      // absent, not a directory, or still holding another disabled object
+    }
+  }
+  return {
+    removed,
+    modified,
+    missing,
+    refused,
+    removed_directories: removedDirectories,
+    retained_directories: retainedDirectories
+  };
+}
+
+/**
+ * Removes empty managed skill roots left after detach. A root with any entry
+ * is kept and reported; the evoplug-created parent (`.../skills/evoplug`) is
+ * removed only when it is itself empty.
+ */
+async function cleanupEmptySkillRoots(
+  roots: readonly string[]
+): Promise<{
+  removed: string[];
+  retained: Array<{ path: string; entries: number }>;
+  failed: Array<{ path: string; reason: string }>;
+}> {
+  const removed: string[] = [];
+  const retained: Array<{ path: string; entries: number }> = [];
+  const failed: Array<{ path: string; reason: string }> = [];
+  for (const root of roots) {
+    let entries;
+    try {
+      entries = await readdir(root);
+    } catch {
+      // The skill-file pass may already have removed the root. The parent
+      // `skills/evoplug` still belongs to evoplug and may be empty now.
+      const parent = dirname(root);
+      if (basename(parent) === "evoplug") {
+        try {
+          if ((await readdir(parent)).length === 0) {
+            await rmdir(parent);
+            removed.push(parent);
+          }
+        } catch {
+          // Parent already gone or not removable.
+        }
+      }
+      continue;
+    }
+    if (entries.length > 0) {
+      retained.push({ path: root, entries: entries.length });
+      continue;
+    }
+    try {
+      await rmdir(root);
+      removed.push(root);
+    } catch {
+      failed.push({ path: root, reason: "rmdir_failed" });
+      continue;
+    }
+    const parent = dirname(root);
+    if (basename(parent) !== "evoplug") continue;
+    try {
+      if ((await readdir(parent)).length === 0) {
+        await rmdir(parent);
+        removed.push(parent);
+      }
+    } catch {
+      // Parent already gone or not removable; the empty root is still removed.
+    }
+  }
+  return { removed, retained, failed };
+}
+
+/**
+ * What a purge would delete. `ready` is the only state that allows the
+ * recursive removal; every other state is decided before side effects run so
+ * a refused purge never stops serve or detaches a host first.
+ */
+type PurgeInspection =
+  | { readonly kind: "missing" }
+  | { readonly kind: "symlink" }
+  | { readonly kind: "not_directory" }
+  | { readonly kind: "not_product_home" }
+  | { readonly kind: "unknown_entry"; readonly entry: string }
+  | { readonly kind: "ready" };
+
+const PRODUCT_INIT_MARKER = "init.complete.json";
+
+function errorCodeOf(error: unknown): string | null {
+  return isRecord(error) && typeof error["code"] === "string" ? error["code"] : null;
+}
+
+async function inspectPurgeHome(home: string): Promise<PurgeInspection> {
+  let info;
+  try {
+    info = await lstat(home);
+  } catch (error) {
+    return errorCodeOf(error) === "ENOENT" ? { kind: "missing" } : { kind: "not_product_home" };
+  }
+  if (info.isSymbolicLink()) return { kind: "symlink" };
+  if (!info.isDirectory()) return { kind: "not_directory" };
   let entries;
   try {
     entries = await readdir(home, { withFileTypes: true });
   } catch {
-    return { ok: false, status: "rejected", error: kernelError("E_IO", { details: { kind: "none" } }) };
+    return { kind: "not_product_home" };
   }
   for (const entry of entries) {
     if (!HOME_LAYOUT_ENTRIES.has(entry.name)) {
-      return {
-        ok: false,
-        status: "conflict",
-        error: kernelError("E_UNINSTALL_NONMANAGED", {
-          details: { kind: "field", path: entry.name, rule: "non_managed_entry" }
-        })
-      };
+      return { kind: "unknown_entry", entry: entry.name };
     }
+  }
+  // A recursive purge needs proof that this tree is a real initialized product
+  // home. Top-level `db/` or `logs/` directories can be recreated by anything;
+  // only the completion marker written by `init` is the product's own proof.
+  const markerPath = join(home, PRODUCT_INIT_MARKER);
+  let markerStat;
+  try {
+    markerStat = await lstat(markerPath);
+  } catch {
+    return { kind: "not_product_home" };
+  }
+  if (!markerStat.isFile() || markerStat.isSymbolicLink()) {
+    return { kind: "not_product_home" };
+  }
+  const marker = await readInitCompleteMarker(home);
+  if (!marker.ok || marker.value === null) {
+    return { kind: "not_product_home" };
+  }
+  return { kind: "ready" };
+}
+
+function purgeRefusal(inspection: PurgeInspection): ErrorEnvelope | null {
+  switch (inspection.kind) {
+    case "missing":
+    case "ready":
+      return null;
+    case "symlink":
+      return kernelError("E_UNINSTALL_NONMANAGED", {
+        details: { kind: "field", path: "home", rule: "home_is_symlink" }
+      });
+    case "not_directory":
+      return kernelError("E_UNINSTALL_NONMANAGED", {
+        details: { kind: "field", path: "home", rule: "home_not_directory" }
+      });
+    case "not_product_home":
+      return kernelError("E_UNINSTALL_NONMANAGED", {
+        details: { kind: "field", path: "home", rule: "not_a_product_home" }
+      });
+    case "unknown_entry":
+      return kernelError("E_UNINSTALL_NONMANAGED", {
+        details: { kind: "field", path: inspection.entry, rule: "non_managed_entry" }
+      });
+  }
+}
+
+/** Removes an inspected product home; a second call is a no-op, not an error. */
+async function purgeHome(
+  home: string,
+  inspection: PurgeInspection
+): Promise<Result<{ readonly purged: boolean }, ErrorEnvelope>> {
+  const refused = purgeRefusal(inspection);
+  if (refused !== null) {
+    return { ok: false, status: "conflict", error: refused };
+  }
+  if (inspection.kind === "missing") {
+    return { ok: true, status: "ok", value: { purged: false } };
   }
   try {
     await rm(home, { recursive: true, force: true });
   } catch {
-    return { ok: false, status: "rejected", error: kernelError("E_IO", { details: { kind: "none" } }) };
+    // A concurrent purge that won the race leaves the desired end state.
+    if (!existsSync(home)) return { ok: true, status: "ok", value: { purged: true } };
+    return {
+      ok: false,
+      status: "rejected",
+      error: kernelError("E_IO", { details: { kind: "field", path: "home", rule: "purge_failed" } })
+    };
   }
-  return { ok: true, status: "ok", value: undefined };
+  return { ok: true, status: "ok", value: { purged: true } };
 }
 
 async function recordUninstallInDatabase(
@@ -2635,56 +3894,290 @@ async function recordUninstallInDatabase(
   }
 }
 
+/**
+ * Rejects an install manifest whose root or entries could make uninstall
+ * delete something outside `<home>/install`: a forged `install_root`, a
+ * `..` entry, or a manifest recorded for another home.
+ *
+ * The lexical check is not enough by itself: `<home>/install/<version>` can be
+ * a symlink to a directory outside the home. The real filesystem paths are
+ * therefore checked too, and each existing entry must resolve inside the real
+ * install root. Returns the first problem as a stable rule string, or null
+ * when the record is contained.
+ */
+async function installManifestProblem(
+  manifest: InstallManifestFile,
+  home: string
+): Promise<string | null> {
+  if (resolve(manifest.home_root) !== resolve(home)) {
+    return "home_root_mismatch";
+  }
+  const base = resolve(join(home, "install"));
+  const installRoot = resolve(manifest.install_root);
+  if (dirname(installRoot) !== base) {
+    return "install_root_outside_install_dir";
+  }
+  for (const entry of manifest.files) {
+    if (isAbsolute(entry.path) || entry.path.includes("\0")) {
+      return "entry_not_relative";
+    }
+    const absolute = resolve(installRoot, entry.path);
+    if (!isStrictlyInside(installRoot, absolute)) {
+      return "entry_escapes_install_root";
+    }
+  }
+
+  const homeReal = await realpath(home).catch((): null => null);
+  if (homeReal === null) {
+    return "home_unresolved";
+  }
+  const baseReal = await realpath(base).catch((): null => null);
+  if (baseReal === null) {
+    // No install directory exists, so uninstall deletes nothing below it.
+    return null;
+  }
+  if (!isStrictlyInside(homeReal, baseReal)) {
+    return "install_dir_escapes_home";
+  }
+  let rootInfo;
+  try {
+    rootInfo = await lstat(installRoot);
+  } catch (error) {
+    if (errorCodeOf(error) === "ENOENT") return null;
+    return "install_root_unreadable";
+  }
+  if (rootInfo.isSymbolicLink()) {
+    return "install_root_is_symlink";
+  }
+  if (!rootInfo.isDirectory()) {
+    return "install_root_not_directory";
+  }
+  const installRootReal = await realpath(installRoot).catch((): null => null);
+  if (installRootReal === null) {
+    return "install_root_unresolved";
+  }
+  if (
+    !isStrictlyInside(baseReal, installRootReal) ||
+    !isStrictlyInside(homeReal, installRootReal)
+  ) {
+    return "install_root_escapes_home";
+  }
+  for (const entry of manifest.files) {
+    const absolute = resolve(installRoot, entry.path);
+    let entryInfo;
+    try {
+      entryInfo = await lstat(absolute);
+    } catch (error) {
+      if (errorCodeOf(error) === "ENOENT") continue;
+      return "entry_unreadable";
+    }
+    if (entryInfo.isSymbolicLink()) {
+      // A symlink that resolves outside would make the hash read (and any
+      // later path-based deletion) cross the install boundary.
+      const entryReal = await realpath(absolute).catch((): null => null);
+      if (entryReal !== null && !isStrictlyInside(installRootReal, entryReal)) {
+        return "entry_escapes_install_root";
+      }
+      continue;
+    }
+    const entryReal = await realpath(absolute).catch((): null => null);
+    if (entryReal === null) {
+      return "entry_unreadable";
+    }
+    if (!isStrictlyInside(installRootReal, entryReal)) {
+      return "entry_escapes_install_root";
+    }
+  }
+  return null;
+}
+
+/**
+ * Finds and validates the installation record before any side effect. The
+ * same three locations as before are searched (fixed destination, the
+ * `current` pointer, then direct children), but a file that exists and does
+ * not parse, or parses to a record outside this home, stops the uninstall.
+ */
+async function resolveUninstallManifest(
+  home: string,
+  root: string,
+  currentPath: string
+): Promise<Result<InstallManifestFile | null, ErrorEnvelope>> {
+  const candidates: string[] = [
+    join(installDestination(home), INSTALL_MANIFEST_FILE)
+  ];
+  try {
+    const pointer: unknown = JSON.parse(await readFile(currentPath, "utf8"));
+    if (isRecord(pointer) && typeof pointer["install_root"] === "string") {
+      candidates.push(join(pointer["install_root"], INSTALL_MANIFEST_FILE));
+    }
+  } catch {
+    // no current pointer: the destination and child scan still apply
+  }
+  try {
+    const children = await readdir(root, { withFileTypes: true });
+    for (const child of children) {
+      if (!child.isDirectory() || child.name.startsWith(".staging-")) continue;
+      candidates.push(join(root, child.name, INSTALL_MANIFEST_FILE));
+    }
+  } catch {
+    // no install root yet
+  }
+  for (const path of candidates) {
+    const manifest = await readInstallManifest(path);
+    if (manifest === null) {
+      if (existsSync(path)) {
+        return {
+          ok: false,
+          status: "conflict",
+          error: kernelError("E_UNINSTALL_NONMANAGED", {
+            details: { kind: "field", path: "install_manifest", rule: "malformed_manifest" }
+          })
+        };
+      }
+      continue;
+    }
+    const problem = await installManifestProblem(manifest, home);
+    if (problem !== null) {
+      return {
+        ok: false,
+        status: "conflict",
+        error: kernelError("E_UNINSTALL_NONMANAGED", {
+          details: { kind: "field", path: "install_manifest", rule: problem }
+        })
+      };
+    }
+    return { ok: true, status: "ok", value: manifest };
+  }
+  return { ok: true, status: "ok", value: null };
+}
+
 export async function runUninstall(request: LocalCliRequest): Promise<LocalCliOutcome> {
   const root = installRoot(request.home);
   const currentPath = join(root, INSTALL_CURRENT_FILE);
-  let manifest = await readInstallManifest(join(installDestination(request.home), INSTALL_MANIFEST_FILE));
-  if (manifest === null) {
-    try {
-      const pointer: unknown = JSON.parse(await readFile(currentPath, "utf8"));
-      if (isRecord(pointer) && typeof pointer["install_root"] === "string") {
-        manifest = await readInstallManifest(join(pointer["install_root"], INSTALL_MANIFEST_FILE));
-      }
-    } catch {
-      manifest = null;
+  const dryRun = flagOption(request, "dry-run");
+  const purgeRequested = flagOption(request, "purge-data") || flagOption(request, "purge");
+  const hostFilter = request.positionals[0] ?? null;
+
+  // 1. Resolve and validate the installation record before touching anything:
+  //    a bad record must not stop serve or detach a host first.
+  const resolved = await resolveUninstallManifest(request.home, root, currentPath);
+  if (!resolved.ok) {
+    return failure(resolved.status, resolved.error, exitCodeForFailure(resolved.status, resolved.error));
+  }
+  const manifest = resolved.value;
+  const removeSkills = flagOption(request, "remove-skills");
+  const initMarker = await readInitCompleteMarker(request.home);
+  if (!initMarker.ok) {
+    return failure(initMarker.status, initMarker.error, ioExit(initMarker.status, initMarker.error));
+  }
+  // A source-directory install can have a valid install manifest before `init`
+  // has created the product database. There are no host or skill registrations
+  // to inventory in that state, so a plain uninstall can remove the install
+  // record without manufacturing an empty database and treating its missing
+  // domain tables as corruption. Initialized homes still fail closed below.
+  const hasDatabaseLayout = existsSync(homeLayout(request.home).db_dir);
+  const installOnlyHome =
+    initMarker.value === null && !hasDatabaseLayout && hostFilter === null && !removeSkills;
+  const skipHostInventory =
+    (dryRun && hostFilter === null && !removeSkills) || installOnlyHome;
+
+  // 2. A host positional must name a host this home knows about; otherwise it
+  //    is a usage mistake, not a silent no-op. A no-host, no-skill dry run is
+  //    a read-only install/purge preview and does not need host-domain tables.
+  //    Real uninstall and skill previews still read both inventories and fail
+  //    closed when the schema cannot be queried. The install-only exception
+  //    above has no initialized product database and therefore no inventory.
+  let hostTargetsRead: InventoryRead<UninstallHostTarget[]> = { value: [], error: null };
+  let managedHosts: InventoryRead<string[]> = { value: [], error: null };
+  if (!skipHostInventory) {
+    hostTargetsRead = hostsForUninstall(request.home, hostFilter);
+    managedHosts = managedRootHosts(request.home, hostFilter);
+    if (hostTargetsRead.error !== null) {
+      return failure("degraded", hostTargetsRead.error, EXIT_DEGRADED);
+    }
+    if (managedHosts.error !== null) {
+      return failure("degraded", managedHosts.error, EXIT_DEGRADED);
     }
   }
-  if (manifest === null) {
-    try {
-      const candidates = await readdir(root, { withFileTypes: true });
-      for (const candidate of candidates) {
-        if (!candidate.isDirectory() || candidate.name.startsWith(".staging-")) {
-          continue;
-        }
-        const found = await readInstallManifest(
-          join(root, candidate.name, INSTALL_MANIFEST_FILE)
-        );
-        if (found !== null) {
-          manifest = found;
-          break;
-        }
-      }
-    } catch {
-      manifest = null;
-    }
-  }
-  if (manifest === null) {
-    if (flagOption(request, "purge-data")) {
-      if (flagOption(request, "dry-run")) {
-        return success({ status: "no_op", removed: 0, modified: 0, purged: true, dry_run: true });
-      }
-      const purged = await purgeHome(request.home);
-      if (!purged.ok) {
-        return failure(purged.status, purged.error, exitCodeForFailure(purged.status, purged.error));
-      }
-      return success({ status: "no_op", removed: 0, modified: 0, purged: true });
-    }
-    return success({ status: "no_op", removed: 0, modified: 0, purged: false, dry_run: flagOption(request, "dry-run") });
+  const hostTargets = hostTargetsRead.value;
+  if (
+    hostFilter !== null &&
+    hostTargets.length === 0 &&
+    managedHosts.value.length === 0
+  ) {
+    return failure("rejected", fieldError("host", "unknown_host"), EXIT_USAGE);
   }
 
-  // A dry run classifies every manifest path and deletes nothing: no
-  // unlink, no rmdir, no manifest removal and no current-pointer removal.
-  if (flagOption(request, "dry-run")) {
+  // 3. Purge preflight: containment and product-home checks happen before the
+  //    side effects, so a refused purge leaves the installation intact.
+  let purgeInspection: PurgeInspection = { kind: "missing" };
+  if (purgeRequested) {
+    purgeInspection = await inspectPurgeHome(request.home);
+    const refused = purgeRefusal(purgeInspection);
+    if (refused !== null) {
+      return failure("conflict", refused, EXIT_CONFLICT);
+    }
+  }
+
+  let skillsModified = 0;
+  let sideEffects: JsonValue = toJsonValue({
+    stopped_serve: "skipped",
+    detached: [],
+    skills: null
+  });
+
+  const skillHosts = [...new Set([
+    ...hostTargets.map((target) => target.host_id),
+    ...managedHosts.value
+  ])];
+  // 5. Skill inventory is read-only and must be complete before the first
+  //    destructive step. A query that failed is reported as degraded instead
+  //    of being mistaken for "nothing to remove".
+  if (removeSkills && managedHosts.error !== null) {
+    return failure("degraded", managedHosts.error, EXIT_DEGRADED);
+  }
+  const skillRootsRead = managedRootPaths(request.home, skillHosts);
+  if (removeSkills && skillRootsRead.error !== null) {
+    return failure("degraded", skillRootsRead.error, EXIT_DEGRADED);
+  }
+  const skillRoots = skillRootsRead.value;
+  const skillFilesRead = removeSkills
+    ? adoptedSkillFiles(request.home, skillHosts)
+    : { value: [], error: null };
+  if (removeSkills && skillFilesRead.error !== null) {
+    return failure("degraded", skillFilesRead.error, EXIT_DEGRADED);
+  }
+  const skillFiles = skillFilesRead.value;
+
+  // 6. A dry run classifies every requested cleanup, including adopted skills,
+  // without stopping serve or changing the filesystem.
+  if (dryRun) {
+    const purgePreview = purgeRequested
+      ? { would_purge: purgeInspection.kind === "ready", purge_state: purgeInspection.kind }
+      : {};
+    const skillPreview = removeSkills
+      ? await previewAdoptedSkillFiles(skillFiles)
+      : null;
+    const sideEffects = toJsonValue({
+      stopped_serve: "skipped",
+      detached: [],
+      skills: skillPreview,
+      skill_roots: { removed: [], retained: [], failed: [] }
+    });
+    if (manifest === null) {
+      const degraded = skillPreview !== null &&
+        (skillPreview.modified !== 0 || skillPreview.refused.length !== 0);
+      return success({
+        status: degraded ? "partial" : "no_op",
+        removed: 0,
+        modified: 0,
+        missing: 0,
+        purged: false,
+        dry_run: true,
+        ...purgePreview,
+        side_effects: sideEffects
+      }, degraded ? EXIT_DEGRADED : EXIT_OK);
+    }
     let removable = 0;
     let modified = 0;
     let missing = 0;
@@ -2700,16 +4193,131 @@ export async function runUninstall(request: LocalCliRequest): Promise<LocalCliOu
         missing += 1;
         continue;
       }
-      if (entry.hash !== null && hashBytes(bytes) === entry.hash) {
-        removable += 1;
-      } else {
-        modified += 1;
-      }
+      if (entry.hash !== null && hashBytes(bytes) === entry.hash) removable += 1;
+      else modified += 1;
     }
-    const status = modified > 0 ? "partial" : "removed";
+    const degraded = modified > 0 || (skillPreview?.modified ?? 0) > 0;
     return success(
-      { status, removed: removable, modified, missing, purged: false, dry_run: true },
-      modified > 0 ? EXIT_DEGRADED : EXIT_OK
+      { status: degraded ? "partial" : "removed", removed: removable, modified, missing, purged: false, dry_run: true, ...purgePreview, side_effects: sideEffects },
+      degraded ? EXIT_DEGRADED : EXIT_OK
+    );
+  }
+
+  // 7. Stop the kernel before taking the local writer lock. A stop that timed
+  //    out, or whose signal could not be delivered, leaves a live writer and
+  //    must abort before detach, manifest removal or purge.
+  const stopped = await stopServeForUninstall(request.home);
+  if (serveStopIsBlocking(stopped.reason)) {
+    return failure(
+      "conflict",
+      kernelError("E_CONFLICT", {
+        details: {
+          kind: "field",
+          path: "runtime/endpoint.json",
+          rule: `serve_stop_${stopped.reason}`
+        },
+        retryable: true
+      }),
+      EXIT_CONFLICT,
+      "kernel serve did not stop; the installation record was kept for retry"
+    );
+  }
+  // 7. Detach each attached (host, mode, config space) through the same
+  //    operation `detach` uses, so ownership resolution matches the attach.
+  const detached: JsonValue[] = [];
+  const detachConflicts: JsonValue[] = [];
+  for (const target of hostTargets) {
+    const outcome = await runHostAttach({
+      ...request,
+      command: "detach",
+      positionals: [target.host_id],
+      options: {
+        ...request.options,
+        mode: target.mode,
+        "config-space": target.config_space
+      }
+    }, "detach");
+    const detachValue = outcome.ok && isRecord(outcome.value) ? outcome.value : null;
+    const status = !outcome.ok
+      ? "failed"
+      : detachValue !== null && detachValue["status"] === "partial"
+        ? "partial"
+        : "detached";
+    const report = {
+      host_id: target.host_id,
+      mode: target.mode,
+      config_space: target.config_space,
+      ok: outcome.ok,
+      status,
+      ...(outcome.ok ? {} : { error: outcome.error.code })
+    };
+    detached.push(toJsonValue(report));
+    if (status !== "detached") {
+      detachConflicts.push(toJsonValue(report));
+    }
+  }
+  if (detachConflicts.length > 0) {
+    // A partial detach has already left some registration or file in place.
+    // Deleting the manifest, the current pointer or a purge target now would
+    // erase the evidence needed to retry, so stop before every later
+    // destructive step.
+    return success({
+      status: "partial",
+      removed: 0,
+      modified: 0,
+      missing: 0,
+      purged: false,
+      detach_conflicted: true,
+      conflicts: detachConflicts,
+      side_effects: toJsonValue({
+        stopped_serve: stopped.reason,
+        detached,
+        skills: null,
+        skill_roots: null
+      })
+    }, EXIT_DEGRADED);
+  }
+  const skills = removeSkills
+    ? await removeAdoptedSkillFiles(skillFiles, skillRoots)
+    : null;
+  // Detach removes the managed-root registrations; the directories it
+  // created are cleaned here. Any non-empty root (a user file, an adopted
+  // skill that was preserved) stays and is reported.
+  const skillRootCleanup = await cleanupEmptySkillRoots(skillRoots);
+  skillsModified = skills?.modified ?? 0;
+  sideEffects = toJsonValue({
+    stopped_serve: stopped.reason,
+    detached,
+    skills,
+    skill_roots: skillRootCleanup
+  });
+
+  if (manifest === null) {
+    // No install manifest means there are no manifest files to remove, but
+    // `--remove-skills` may still have run against adopted files. A refused or
+    // failed skill removal is a partial outcome, not a no-op; keep its status
+    // consistent with the degraded exit code and the side effects.
+    const status = skillsModified > 0 ? "partial" : "no_op";
+    if (purgeRequested) {
+      const purged = await purgeHome(request.home, purgeInspection);
+      if (!purged.ok) {
+        return success({
+          status: "partial",
+          removed: 0,
+          modified: 0,
+          purged: false,
+          purge_error: purged.error.code,
+          side_effects: sideEffects
+        }, EXIT_DEGRADED);
+      }
+      return success(
+        { status, removed: 0, modified: 0, purged: purged.value.purged, side_effects: sideEffects },
+        skillsModified > 0 ? EXIT_DEGRADED : EXIT_OK
+      );
+    }
+    return success(
+      { status, removed: 0, modified: 0, purged: false, side_effects: sideEffects },
+      skillsModified > 0 ? EXIT_DEGRADED : EXIT_OK
     );
   }
 
@@ -2764,16 +4372,31 @@ export async function runUninstall(request: LocalCliRequest): Promise<LocalCliOu
     await lock.value.release();
   }
 
-  if (flagOption(request, "purge-data")) {
-    const purged = await purgeHome(request.home);
+  if (purgeRequested) {
+    const purged = await purgeHome(request.home, purgeInspection);
     if (!purged.ok) {
-      return failure(purged.status, purged.error, exitCodeForFailure(purged.status, purged.error));
+      return success({
+        status: "partial",
+        removed,
+        modified,
+        missing,
+        purged: false,
+        purge_error: purged.error.code,
+        side_effects: sideEffects
+      }, EXIT_DEGRADED);
     }
-    return success({ status: "removed", removed, modified, purged: true });
+    return success(
+      { status: "removed", removed, modified, purged: purged.value.purged, side_effects: sideEffects },
+      skillsModified > 0 ? EXIT_DEGRADED : EXIT_OK
+    );
   }
 
-  const status = modified > 0 ? "partial" : "removed";
-  return success({ status, removed, modified, missing, purged: false }, modified > 0 ? EXIT_DEGRADED : EXIT_OK);
+  const degraded = modified > 0 || skillsModified > 0;
+  const status = degraded ? "partial" : "removed";
+  return success(
+    { status, removed, modified, missing, purged: false, side_effects: sideEffects },
+    degraded ? EXIT_DEGRADED : EXIT_OK
+  );
 }
 
 /* ------------------------------------------------------------------ */
@@ -2784,6 +4407,10 @@ export async function runServeCommand(request: LocalCliRequest): Promise<LocalCl
   const argv: string[] = ["--home", request.home];
   if (flagOption(request, "foreground")) {
     argv.push("--foreground");
+  }
+  const idleExitMs = stringOption(request, "idle-exit-ms");
+  if (idleExitMs !== null) {
+    argv.push("--idle-exit-ms", idleExitMs);
   }
   for (const name of [
     "generation-binding-key",
@@ -2808,6 +4435,10 @@ export async function runServeCommand(request: LocalCliRequest): Promise<LocalCl
     for (const host of allowedHosts.split(",").map((value) => value.trim()).filter((value) => value.length > 0)) {
       argv.push("--jev-allowed-host", host);
     }
+  }
+  const allowedHost = stringOption(request, "jev-allowed-host");
+  if (allowedHost !== null) {
+    argv.push("--jev-allowed-host", allowedHost);
   }
   const served = await runServe(argv, process.env);
   if (served.exit_code === EXIT_OK) {
@@ -2863,7 +4494,8 @@ async function runExport(request: LocalCliRequest): Promise<LocalCliOutcome> {
       database_bytes: value.database_bytes,
       journal_files: value.journal_files,
       blob_files: value.blob_files,
-      byte_length: value.byte_length
+      byte_length: value.byte_length,
+      notice: "导出包含会话原文（prompt 内容在 blob 与事件记录中）；分享前请自行检查。"
     });
   } finally {
     await lock.value.release();
@@ -3035,7 +4667,7 @@ async function probeGenerationAfterAttach(input: {
   const registry = createPackagedGenerationRegistry();
   const entry = registry.list?.().find((candidate) => candidate.spec.host_id === input.host_id) ?? null;
   if (entry === null) return null;
-  const probeEnv = withCredentialEnv(input.host_env, input.credential_env, process.env);
+  const probeEnv = withHostCredentials(entry.spec, input.host_env, input.credential_env, process.env);
   const executable = resolveGenerationExecutable(entry.spec, undefined, probeEnv);
   if (executable === null) {
     return toJsonValue({ status: "blocked", reason: "generation_executable_not_found", backend_id: entry.spec.backend_id });
@@ -3147,6 +4779,23 @@ async function runDoctorGeneration(request: LocalCliRequest): Promise<LocalCliOu
   }
 }
 
+const PROBE_CONTROL_UNCONFIRMED_DIAGNOSTIC =
+  "Cannot confirm attach probe control support; check the serve version and restart it.";
+const PROBE_CONTROL_PROTOCOL_DIAGNOSTIC =
+  "Attach probe control response was invalid; check the serve protocol and retry.";
+const PROBE_CONTROL_TRANSPORT_DIAGNOSTIC =
+  "Attach probe control query failed; check the serve connection and retry.";
+
+function probeControlFailureDiagnostic(error: ErrorEnvelope): string {
+  if (error.code === "E_IPC_METHOD_UNKNOWN") {
+    return PROBE_CONTROL_UNCONFIRMED_DIAGNOSTIC;
+  }
+  if (error.code === "E_IPC_PROTOCOL") {
+    return PROBE_CONTROL_PROTOCOL_DIAGNOSTIC;
+  }
+  return PROBE_CONTROL_TRANSPORT_DIAGNOSTIC;
+}
+
 /**
  * Appendix I.1. When `serve` is running, this process still owns the caller's
  * host environment: it resolves the artifact targets and managed-root absolute
@@ -3205,6 +4854,62 @@ async function runHostAttachViaServe(input: {
   try {
     const defaults = attachDefaults(input.host_id);
     if (defaults === null) return null;
+    const callerConfig = await readConfigFile(input.request.home);
+    const explicitSkip = input.command === "attach" && flagOption(input.request, "skip-probe");
+    let skipProbe = explicitSkip;
+    if (input.command === "attach") {
+      if (!callerConfig.ok) {
+        return failure(callerConfig.status, callerConfig.error, ioExit(callerConfig.status, callerConfig.error));
+      }
+      if (!shouldProbeOnAttach(callerConfig.value, explicitSkip)) {
+        let control: Result<IpcResult["host.attach.probe_control"], ErrorEnvelope>;
+        try {
+          control = await client.value.request("host.attach.probe_control", {});
+        } catch {
+          return failure(
+            "degraded",
+            makeErrorEnvelope({
+              code: "E_IO",
+              category: "ipc",
+              message_key: "error.e_io",
+              stage: "host_attach_probe_control",
+              retryable: true,
+              side_effect: "none",
+              details: { kind: "field", path: "request", rule: "request_exception" }
+            }),
+            EXIT_UNAVAILABLE,
+            PROBE_CONTROL_TRANSPORT_DIAGNOSTIC
+          );
+        }
+        if (!control.ok) {
+          return failure(
+            control.status,
+            control.error,
+            exitCodeForFailure(control.status, control.error),
+            probeControlFailureDiagnostic(control.error)
+          );
+        }
+        if (!isHostAttachProbeControl(control.value)) {
+          return failure(
+            "rejected",
+            makeErrorEnvelope({
+              code: "E_IPC_PROTOCOL",
+              category: "ipc",
+              message_key: "error.e_ipc_protocol",
+              stage: "host_attach_probe_control",
+              retryable: false,
+              side_effect: "none",
+              details: { kind: "none" }
+            }),
+            EXIT_UNAVAILABLE,
+            PROBE_CONTROL_UNCONFIRMED_DIAGNOSTIC
+          );
+        }
+        // Freeze the observed opt-out so a concurrent config write cannot
+        // turn the automatic probe back on for this attach.
+        skipProbe = true;
+      }
+    }
     const registry = createHostAdapterRegistry({
       ...(input.artifact_dir === undefined ? {} : { artifact_dir: input.artifact_dir }),
       host_env: process.env,
@@ -3243,7 +4948,6 @@ async function runHostAttachViaServe(input: {
     }
     // Appendix Q.1: the caller resolves the same declaration subset the
     // server registers, so a disabled memory/instructions root is never sent.
-    const callerConfig = await readConfigFile(input.request.home);
     const managedBlocks = callerConfig.ok &&
       callerConfig.value.features?.includes("managed_blocks") === true;
     const roots = declaration === null || home === null
@@ -3277,7 +4981,8 @@ async function runHostAttachViaServe(input: {
         project_root: process.cwd(),
         // Appendix J.5: the server persists and only ever uses this snapshot
         // for version reads, generation probes and review generation.
-        host_env: callerEnv
+        host_env: callerEnv,
+        ...(skipProbe ? { skip_probe: true } : {})
       },
       // Attach runs the host's own capability/generation probe inside the
       // handler (Claude Code and Codex start a real CLI process). It is a
@@ -3292,6 +4997,142 @@ async function runHostAttachViaServe(input: {
   } finally {
     client.value.close();
   }
+}
+
+interface GenerationBindingOutcome {
+  readonly binding: JsonValue;
+  /**
+   * Undoes the binding when the attach that triggered it fails. Null when the
+   * binding already existed or could not be created.
+   */
+  readonly rollback: (() => Promise<void>) | null;
+}
+
+/**
+ * Binds the generation backend to the attached host when the user has not
+ * configured one. The credential reference stays `null`: the child inherits
+ * the host's own provider keys through the adapter-declared whitelist.
+ *
+ * A host whose provider endpoint cannot be inferred (anything other than Pi
+ * and oh-my-pi) is left deferred instead of guessing a receiver.
+ *
+ * The caller holds the writer lock and passes its open database connection, so
+ * the config file, the DB config profile and the standing egress policy move
+ * as one unit under the cross-process writer lock. `rollback` restores all
+ * three when the surrounding attach fails.
+ */
+async function autoBindGenerationAtAttach(input: {
+  readonly request: LocalCliRequest;
+  readonly host_id: string;
+  readonly host_env: Readonly<Record<string, string>>;
+  readonly connection: SqliteConnection;
+}): Promise<GenerationBindingOutcome> {
+  const skip = (value: JsonValue): GenerationBindingOutcome => ({ binding: value, rollback: null });
+  const current = await readConfigFile(input.request.home);
+  if (!current.ok) return skip(toJsonValue({ status: "skipped", reason: "config_unreadable" }));
+  if (current.value.review_backend.enabled) {
+    return skip(toJsonValue({
+      status: current.value.review_backend.backend_id === input.host_id ? "existing" : "kept",
+      backend_id: current.value.review_backend.backend_id
+    }));
+  }
+  const policy = resolveGenerationEgressPolicy({
+    host_id: input.host_id,
+    model: null,
+    provider_endpoint: null,
+    project_exclusions: current.value.projects.excluded_project_ids,
+    env: { ...process.env, ...input.host_env },
+    read_file: (path) => {
+      try {
+        return readFileSync(path, "utf8");
+      } catch {
+        return null;
+      }
+    }
+  });
+  if (!policy.ok) {
+    return skip(toJsonValue({
+      status: "deferred",
+      reason: policy.error.details.kind === "field" ? policy.error.details.rule : policy.error.code
+    }));
+  }
+  const next = parseConfigText(canonicalConfigJson({
+    ...current.value,
+    egress_policy_version: policy.value.policy.policy_version,
+    review_backend: {
+      enabled: true,
+      backend_id: input.host_id,
+      secret_ref: null
+    }
+  }));
+  if (!next.ok) {
+    return skip(toJsonValue({ status: "deferred", reason: next.error.code }));
+  }
+  const marker = await readInitCompleteMarker(input.request.home);
+  if (!marker.ok || marker.value === null) {
+    return skip(toJsonValue({ status: "deferred", reason: "home_incomplete" }));
+  }
+  const markerValue = marker.value;
+
+  // Capture the prior state before the first write so a later attach failure
+  // can put the file, the profile and the policy activation back.
+  const layout = homeLayout(input.request.home);
+  const previousText = await readFile(layout.config_path, "utf8").catch((): null => null);
+  const previousMarkerText = await readFile(layout.init_complete_path, "utf8").catch((): null => null);
+  const activeBefore = activeStandingEgressPolicyVersions(input.connection);
+
+  const committed = await applyConfigWrite(
+    input.request,
+    current.value,
+    next.value,
+    layout,
+    markerValue
+  );
+  if (committed.status !== "ok") {
+    return skip(toJsonValue({ status: "deferred", reason: "config_write_failed" }));
+  }
+  try {
+    activateStandingEgressPolicy(input.connection, policy.value, Date.now());
+  } catch {
+    // The binding is still usable; the standing policy is re-derived by the
+    // review egress path if activation failed.
+  }
+
+  const rollback = async (): Promise<void> => {
+    if (previousText !== null) {
+      await writeFileAtomicDurable(layout.config_path, previousText).catch(() => {});
+    }
+    try {
+      applyConfigProfile(
+        input.connection,
+        current.value,
+        markerValue.config_version,
+        computeConfigContentHash(current.value),
+        Date.now()
+      );
+    } catch {
+      // best-effort rollback only
+    }
+    if (activeBefore.ok) {
+      try {
+        restoreStandingEgressPolicyActivation(input.connection, activeBefore.value, Date.now());
+      } catch {
+        // best-effort rollback only
+      }
+    }
+    if (previousMarkerText !== null) {
+      await writeFileAtomicDurable(layout.init_complete_path, previousMarkerText).catch(() => {});
+    }
+  };
+
+  return {
+    binding: toJsonValue({
+      status: "bound",
+      backend_id: input.host_id,
+      credential_ref: "cli-inherited"
+    }),
+    rollback
+  };
 }
 
 async function runHostAttach(
@@ -3359,17 +5200,49 @@ async function runHostAttach(
     return failure(opened.status, opened.error, ioExit(opened.status, opened.error));
   }
   let approvalPort: ReturnType<typeof createLocalApprovalPort> | null = null;
+  let generationBinding: JsonValue | null = null;
+  let generationBindingRollback: (() => Promise<void>) | null = null;
   try {
     const layout = homeLayout(request.home);
     const blobs = BlobStore.open(layout.blobs_dir);
     const now = (): number => Date.now();
+    // The automatic generation binding writes the config file, the config
+    // profile and the standing egress policy. It belongs to this attach, so it
+    // runs under the same writer lock and is rolled back if the attach fails.
+    if (command === "attach") {
+      try {
+        const bound = await autoBindGenerationAtAttach({
+          request,
+          host_id: defaults.host_id,
+          host_env: snapshotHostEnvironment(process.env),
+          connection: opened.value
+        });
+        generationBinding = bound.binding;
+        generationBindingRollback = bound.rollback;
+      } catch {
+        generationBinding = null;
+      }
+    }
+    const failWithRollback = async (outcome: LocalCliOutcome): Promise<LocalCliOutcome> => {
+      if (generationBindingRollback !== null) {
+        try {
+          await generationBindingRollback();
+        } catch {
+          // The attach failure is the primary error.
+        }
+        generationBindingRollback = null;
+      }
+      return outcome;
+    };
     const config = await readConfigFile(request.home);
     if (!config.ok) {
-      return failure(config.status, config.error, ioExit(config.status, config.error));
+      return await failWithRollback(
+        failure(config.status, config.error, ioExit(config.status, config.error))
+      );
     }
-    const probeOnAttach = command === "attach" &&
-      config.value.features?.includes("runtime_probe") === true &&
-      resolveFeatureConfig(config.value).probe.on_attach;
+    const skipProbe = flagOption(request, "skip-probe");
+    const probeAllowed = shouldProbeOnAttach(config.value, skipProbe);
+    const probeOnAttach = command === "attach" && probeAllowed;
     if (command === "attach" && approvalId !== null && approvalHash !== null) {
       const created = createLocalApprovalPort({
         connection: opened.value,
@@ -3378,7 +5251,9 @@ async function runHostAttach(
         now
       });
       if (!created.ok) {
-        return failure(created.status, created.error, exitCodeForFailure(created.status, created.error));
+        return await failWithRollback(
+          failure(created.status, created.error, exitCodeForFailure(created.status, created.error))
+        );
       }
       approvalPort = created;
     }
@@ -3409,9 +5284,9 @@ async function runHostAttach(
       } satisfies Pick<HostAttachDeps, "probe"> : {}),
       registry: createHostAdapterRegistry({
         ...(artifactDir === undefined ? {} : { artifact_dir: artifactDir }),
-        // The bridge inherits the attach caller's environment; host directory
-        // templates expand from that snapshot (appendix H.1).
-        host_env: process.env,
+        // The bridge inherits the attach caller's registered environment;
+        // host directory templates expand from that snapshot (appendix H.1).
+        host_env: hostEnv,
         // Detach must resolve the managed `json_merge` entries it wrote even
         // when no build artifact directory is supplied; the installed artifact
         // root recorded during attach carries the same manifest.
@@ -3462,26 +5337,33 @@ async function runHostAttach(
     });
     if (!result.ok) {
       const status = hostAttachStatus(result.error);
-      return failure(status, result.error, exitCodeForFailure(status, result.error));
+      return await failWithRollback(
+        failure(status, result.error, exitCodeForFailure(status, result.error))
+      );
     }
+    // A partial detach still has live artifacts or a registration to keep.
+    // Revoking managed roots or clearing the host environment here would
+    // erase the very records the retry needs.
+    const detachPartial = command === "detach" &&
+      (result.value as { status?: string }).status === "partial";
     let openCodeTui: JsonValue | null = null;
     if (defaults.host_id === "opencode") {
       if (command === "attach") {
         if (shouldMirrorOpenCodePluginDir(detected.host_version)) {
-          mirrorOpenCodePluginDir(configSpace, process.env);
+          mirrorOpenCodePluginDir(configSpace, hostEnv);
         }
         // Appendix O.1: the server plugin has no UI. Install the TUI companion
         // and register it in tui.json; without it the confirmation capability
         // stays unknown and adoption is impossible, which attach must report.
-        const installed = installOpenCodeTuiPlugin(configSpace, process.env);
+        const installed = installOpenCodeTuiPlugin(configSpace, hostEnv);
         openCodeTui = toJsonValue({
           installed: installed.ok,
           ...(installed.path === undefined ? {} : { path: installed.path }),
           ...(installed.reason === undefined ? {} : { reason: installed.reason })
         });
-      } else {
-        removeOpenCodePluginMirror(configSpace, process.env);
-        removeOpenCodeTuiPlugin(configSpace, process.env);
+      } else if (!detachPartial) {
+        removeOpenCodePluginMirror(configSpace, hostEnv);
+        removeOpenCodeTuiPlugin(configSpace, hostEnv);
       }
     }
     let managedRootsJson: JsonValue;
@@ -3499,7 +5381,9 @@ async function runHostAttach(
         now: Date.now()
       });
       if (!registered.ok) {
-        return failure(registered.status, registered.error, exitCodeForFailure(registered.status, registered.error));
+        return await failWithRollback(
+          failure(registered.status, registered.error, exitCodeForFailure(registered.status, registered.error))
+        );
       }
       managedRootsJson = toJsonValue(registered.value.map((root) => ({
         root_id: root.root_id,
@@ -3507,13 +5391,17 @@ async function runHostAttach(
         state: root.state
       })));
     } else {
-      managedRootsJson = toJsonValue({
-        revoked: revokeManagedRootsForHost(opened.value, defaults.host_id, Date.now())
-      });
-      clearHostEnvironment(request.home, defaults.host_id);
+      managedRootsJson = toJsonValue(
+        detachPartial
+          ? { revoked: 0, skipped: "detach_partial" }
+          : { revoked: revokeManagedRootsForHost(opened.value, defaults.host_id, configSpace, Date.now()) }
+      );
+      if (!detachPartial) {
+        clearHostEnvironment(request.home, defaults.host_id);
+      }
     }
     const attachCredentialEnv = configuredCredentialEnv(config.value);
-    const generationProbe = command === "attach" && versionSupported
+    const generationProbe = command === "attach" && probeAllowed && versionSupported
       ? await probeGenerationAfterAttach({
           connection: opened.value,
           blobs,
@@ -3533,11 +5421,21 @@ async function runHostAttach(
       toJsonValue({
         ...result.value,
         ...(openCodeTui === null ? {} : { opencode_tui: openCodeTui }),
+        ...(generationBinding === null ? {} : { generation_binding: generationBinding }),
         managed_roots: managedRootsJson,
         ...(generationProbe === null ? {} : { generation_probe: generationProbe })
       }),
       result.value.status === "partial" ? EXIT_DEGRADED : EXIT_OK
     );
+  } catch (error) {
+    if (generationBindingRollback !== null) {
+      try {
+        await generationBindingRollback();
+      } catch {
+        // The thrown error is the primary failure.
+      }
+    }
+    throw error;
   } finally {
     approvalPort?.value.close();
     await lock.value.release();
@@ -3601,6 +5499,16 @@ export async function dispatch(request: LocalCliRequest): Promise<LocalCliOutcom
   switch (request.command) {
     case "init":
       return runInit(request);
+    case "setup":
+      return runSetup(request);
+    case "setup.jev":
+      return runSetupJev(request);
+    case "features.list":
+      return runFeaturesList(request);
+    case "features.enable":
+      return runFeaturesSet(request, true);
+    case "features.disable":
+      return runFeaturesSet(request, false);
     case "doctor":
       return runDoctorGeneration(request);
     case "configure":
@@ -3613,6 +5521,10 @@ export async function dispatch(request: LocalCliRequest): Promise<LocalCliOutcom
       return runConfigureShow(request);
     case "status.local":
       return runStatusLocal(request);
+    case "jev.status":
+      return runJevStatus(request);
+    case "hosts.status":
+      return runHostsStatus(request);
     case "install":
       return runInstall(request);
     case "uninstall":

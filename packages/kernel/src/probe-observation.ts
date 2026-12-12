@@ -1154,7 +1154,12 @@ export function createNativeCaptureObservationSource(
           spec.launch.artifact_mount,
           spec.launch.discovery_entry
         );
-      const resolvedEnv: NodeJS.ProcessEnv = { ...process.env, ...deps.env };
+      // Start from ambient values only for generic process settings, remove
+      // OpenCode path overrides, then apply the explicit attach/fixture env.
+      const resolvedEnv: NodeJS.ProcessEnv = { ...process.env };
+      delete resolvedEnv["OPENCODE_CONFIG_DIR"];
+      delete resolvedEnv["OPENCODE_MODELS_PATH"];
+      Object.assign(resolvedEnv, deps.env ?? {});
       for (const [name, value] of Object.entries(spec.launch.env ?? {})) {
         resolvedEnv[name] = substitute(value, variables);
       }
@@ -1453,7 +1458,12 @@ export function createNativeCaptureObservationSource(
       ) {
         return null;
       }
-      const resolvedEnv: NodeJS.ProcessEnv = { ...process.env, ...deps.env };
+      // Start from ambient values only for generic process settings, remove
+      // OpenCode path overrides, then apply the explicit attach/fixture env.
+      const resolvedEnv: NodeJS.ProcessEnv = { ...process.env };
+      delete resolvedEnv["OPENCODE_CONFIG_DIR"];
+      delete resolvedEnv["OPENCODE_MODELS_PATH"];
+      Object.assign(resolvedEnv, deps.env ?? {});
       for (const [name, value] of Object.entries(spec.launch.env ?? {})) {
         resolvedEnv[name] = substitute(value, variables);
       }

@@ -88,6 +88,8 @@ export interface StateFactView {
   readonly truth_state: "claim" | "observed" | "verified" | "contradicted" | "unknown";
   readonly stale: boolean;
   readonly stale_reason: "artifact_changed" | "verifier_invalidated" | "correction" | "explicit" | null;
+  /** Committed event that caused the last stale transition, when recorded. */
+  readonly stale_trigger_event_id?: Id<"ev"> | null;
   readonly source_ref: SourceRef;
   readonly producer_ref: SourceRef;
   /** Most recent `valid` verifier reference. */
@@ -110,6 +112,46 @@ export interface FactReadPort {
   listFacts(q: FactListQuery): Promise<readonly StateFactView[]>;
   getFact(q: { readonly fact_id: Id<"fact">; readonly binding: VersionBinding }): Promise<StateFactView | null>;
 }
+
+/* ------------------------------------------------------------------ */
+/* Artifact-change staleness (DD-FND-074, design §3.2)                 */
+/* ------------------------------------------------------------------ */
+
+/** What produced an artifact version observation. */
+export type ArtifactChangeCause =
+  | "artifact_write"
+  | "branch_switch"
+  | "test_executed";
+
+/**
+ * One artifact version the trigger proves.
+ *
+ * `subject` matches `StateFactRow.subject` (a repository-relative path for
+ * `code`/`interface_contract` facts, or an artifact ref). `artifact_version`
+ * is `null` when the trigger cannot observe the version; such a subject can
+ * only produce a coverage gap, never a stale transition.
+ */
+export interface ArtifactVersionObservation {
+  readonly subject: string;
+  readonly artifact_version: string | null;
+}
+
+/**
+ * Request to apply one artifact-change trigger to the facts readable under
+ * `binding`. The binding is the scope whose facts are evaluated (for a branch
+ * switch it is the branch being left, not the destination branch).
+ */
+export interface ApplyArtifactChangeRequest {
+  readonly binding: VersionBinding;
+  readonly trigger_event_id: Id<"ev">;
+  readonly cause: ArtifactChangeCause;
+  readonly observed: readonly ArtifactVersionObservation[];
+}
+
+/** Why a candidate fact could not be decided from this trigger. */
+export type StaleCoverageGapReason =
+  | "artifact_version_unknown"
+  | "dependency_unknown";
 
 export interface VerifierListQuery {
   readonly binding: VersionBinding;

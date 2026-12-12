@@ -6,7 +6,7 @@
  * top level, so both files are shared JSON merged in place:
  *
  *   {"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command",
- *     "command":"<node> <entry>","timeout_sec":30}]}]}}
+ *     "command":"<node> <entry>","timeout":30}]}]}}
  *
  * No registration marker is written to `hooks.json`: an extra `schema_version`
  * key makes Codex reject the whole file. The managed layer keeps its marker
@@ -48,10 +48,51 @@ function hookEntries(): readonly HostRegistrationArtifactEntry[] {
   return CODEX_HOOK_EVENTS.map((event) => ({
     pointer: `/hooks/${event}`,
     value: {
-      hooks: [{ type: "command", command: COMMAND, timeout_sec: 30 }]
+      hooks: [{ type: "command", command: COMMAND, timeout: 30 }]
     }
   }));
 }
+
+function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+/** One TOML basic string. JSON escaping is a valid subset for these paths. */
+function tomlString(value: string): string {
+  return JSON.stringify(value);
+}
+
+/** TOML body of the user-config managed block. */
+export function renderConfirmConfigBlock(input: {
+  readonly codex_home: string | null;
+  readonly node: string;
+  readonly evoplug_home: string | null;
+}): string {
+  const entry =
+    input.codex_home === null
+      ? '"$HOME/.codex/hooks/evoplug/evoplug.js"'
+      : shellQuote(`${input.codex_home.replace(/\/+$/u, "")}/hooks/evoplug/evoplug.js`);
+  const env: string[] = ['EVOPLUG_MCP_CONFIRM = "1"'];
+  if (input.evoplug_home !== null) {
+    env.push(`EVOPLUG_HOME = ${tomlString(input.evoplug_home)}`);
+  }
+  return [
+    "# Evoplug native confirmation channel (stdio MCP).",
+    "# Managed by `evolve attach`; edits inside this block are overwritten.",
+    "",
+    "[mcp_servers.evoplug_confirm]",
+    'command = "sh"',
+    `args = [${tomlString("-c")}, ${tomlString(`exec ${shellQuote(input.node)} ${entry} --mcp-confirm`)}]`,
+    `env = { ${env.join(", ")} }`,
+    ""
+  ].join("\n");
+}
+
+export const CODEX_CONFIRM_CONFIG_CONTENT: string = renderConfirmConfigBlock({
+  codex_home: process.env["CODEX_HOME"] ?? null,
+  node: process.execPath,
+  evoplug_home: process.env["EVOPLUG_HOME"] ?? null
+});
 
 export const CODEX_REGISTRATION_ARTIFACT: HostRegistrationArtifact = Object.freeze({
   schema_version: "rsi.host_registration_artifact/1",
@@ -71,14 +112,33 @@ export const CODEX_REGISTRATION_ARTIFACT: HostRegistrationArtifact = Object.free
     /**
      * Stdio MCP confirmation channel (closure design §5.1, appendix K.2).
      *
-     * Codex reads MCP servers only from `config.toml` (user, project or
-     * managed layers); none of those accept an HTML-comment managed block, and
-     * rewriting the user's own `config.toml` is not something an attach may
-     * do. Codex's supported layering for an owned fragment is a profile file:
-     * `-p evoplug-confirm` layers `$CODEX_HOME/evoplug-confirm.config.toml`
-     * on top of the user config without changing it. The file is evoplug-owned
-     * and contains only the confirmation server.
+     * Two carriers, one server:
+     *
+     * - `codex.mcp.confirm_config` appends a TOML managed block to the user's
+     *   `$CODEX_HOME/config.toml`. Codex reads `[mcp_servers.*]` from that file
+     *   in every session, so no `-p` flag is needed. The block is delimited by
+     *   `# rsi:managed:begin/end` comments, which TOML accepts as ordinary
+     *   comments; attach records only the block span and detach removes those
+     *   bytes, so the rest of the user file is untouched.
+     * - `codex.mcp.confirm_profile` stays as the evoplug-owned profile. The
+     *   runtime rewrites it with absolute node/entry paths on the first hook
+     *   run, which is the carrier that survives a custom `CODEX_HOME` being
+     *   moved after attach. It is also the historical form selected by
+     *   `codex -p`.
+     *
+     * The block content is rendered at attach time because Codex passes only
+     * HOME/PATH/TMPDIR to MCP children and does not export CODEX_HOME. Without
+     * an absolute entry path, a custom CODEX_HOME would resolve to the default
+     * `$HOME/.codex` layout and start the wrong file.
      */
+    Object.freeze({
+      target_id: "codex.mcp.confirm_config",
+      path_template: "$CODEX_HOME/config.toml",
+      content: CODEX_CONFIRM_CONFIG_CONTENT,
+      write_mode: "managed_block",
+      requires_trust: false,
+      trust_state: "ready"
+    }),
     Object.freeze({
       target_id: "codex.mcp.confirm_profile",
       path_template: "$CODEX_HOME/evoplug-confirm.config.toml",

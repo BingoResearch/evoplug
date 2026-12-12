@@ -1163,6 +1163,11 @@ export interface SemanticBudgetInput {
   capability: SemanticBackendCapability;
   request: SemanticBackendRequest;
   estimator: { name: "utf8-bytes"; version: "1" };
+  /**
+   * Real shard-plan identity when the planner estimates after projection.
+   * Direct estimator callers may omit it; the historical per-call id remains.
+   */
+  shard_plan_id?: Id;
 }
 
 /* ------------------------------------------------------------------ */
@@ -2533,6 +2538,12 @@ export interface ShardPlanInput {
   closure: ClosureResult;
   snapshot: EvidenceIndexSnapshot;
   service_profile: JevServiceProfile | SemanticBackendCapability;
+  /**
+   * Persisted `evd_service_profile.profile_id` selected with the profile.
+   * Required for capability profiles because `evd_shard_plan` references the
+   * physical row; Jev profiles carry their own `profile_id`.
+   */
+  service_profile_id?: Id;
   limits: RunBudget;
   binding: VersionBinding;
   shard_policy_version: "per_shard/1";

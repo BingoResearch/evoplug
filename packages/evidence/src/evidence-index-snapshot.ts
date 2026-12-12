@@ -200,13 +200,16 @@ function factProjection(rows: readonly EvidenceFactView[]): JsonValue[] {
   return [...rows]
     .map((row) => omitKeys(row, ["fact_id"]))
     .sort((a, b) => {
-      const byReq = compareNullable(a["requirement_id"] as string | null, b["requirement_id"] as string | null);
+      const byReq = compareNullable(
+        (a["requirement_id"] as string | null | undefined) ?? null,
+        (b["requirement_id"] as string | null | undefined) ?? null
+      );
       if (byReq !== 0) {
         return byReq;
       }
       const byProp = compareNullable(
-        a["proposition_id"] as string | null,
-        b["proposition_id"] as string | null
+        (a["proposition_id"] as string | null | undefined) ?? null,
+        (b["proposition_id"] as string | null | undefined) ?? null
       );
       if (byProp !== 0) {
         return byProp;

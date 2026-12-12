@@ -107,8 +107,8 @@ export function computeImplementationHash(input: AdapterManifestInput): Hash {
  * sorted and relative to the adapter package root.
  */
 export const CLAUDE_IMPLEMENTATION_FILES: readonly AdapterManifestFile[] = Object.freeze([
-  { path: "runtime/confirm.ts", sha256: "sha256:a779b01d284079d5336143ee19d28a939c7d635890a6d50b1c389339de8f842b" },
-  { path: "runtime/entry.ts", sha256: "sha256:34dd3b5b854dcad9383ebed1843286ea6fc1964cddf6997d82ab25e98b4d4fa8" },
+  { path: "runtime/confirm.ts", sha256: "sha256:65b44ac4bf6ed6bb737b183a442026d2796fbc493027814988cede8362a29f6a" },
+  { path: "runtime/entry.ts", sha256: "sha256:94c027952d70b090976bbbb606a06721f53a8121a129b1e744a7f9927dee4494" },
   { path: "src/adapter.ts", sha256: "sha256:aa2f4f5bcf95523c5dac72792537351e5b6dac5a717025fc33895c7a35765df1" },
   { path: "src/capabilities.ts", sha256: "sha256:970fcd9e2fe55224e022c4c1fbeb83cd4c25ce022889b0ea48cb7b3563d94447" },
   { path: "src/compaction-spec.ts", sha256: "sha256:47000eedcaf431852253f0ba6f3cd5e6255497d269245de313a4fcf88731057a" },
@@ -116,14 +116,14 @@ export const CLAUDE_IMPLEMENTATION_FILES: readonly AdapterManifestFile[] = Objec
   { path: "src/descriptor.ts", sha256: "sha256:d871fd7a9f836fd396b4c140836bf693022a53270ed6356ed8fddbf6134cd564" },
   { path: "src/events.ts", sha256: "sha256:83eba57bf6b0f341682f4a527729759608936a784858482ec9afa99e745c1877" },
   { path: "src/facts.ts", sha256: "sha256:759aa1213a8f9ac311731bdde97a68d4e94b99660742956af9f8445d3be53c04" },
-  { path: "src/generation-spec.ts", sha256: "sha256:f2fe6d7369188080d389b737b86baf255868b686b8b2a711fd7908e09a593538" },
+  { path: "src/generation-spec.ts", sha256: "sha256:d545e34bf097d26a341632f264749ebccf6b226481a2282d8f26e026e20ea352" },
   { path: "src/hook-identity.ts", sha256: "sha256:e9cb7034074155ea06116f44222568f9c8383e922a78202bc6810d57915ee2ba" },
   { path: "src/index.ts", sha256: "sha256:1d67c995387e3b4c767a8929dfe5e69e8ed64e7091ae664b4453abf9be6014d5" },
   { path: "src/node-types.d.ts", sha256: "sha256:f29ad01467238f4b0918f1d9480a4015134737b951f2de372bd825354b6d160a" },
-  { path: "src/normalize.ts", sha256: "sha256:c2de9453724d8d8b4fd70cb52d74e10a61a075dbb78ba4941e79b57d6787392c" },
+  { path: "src/normalize.ts", sha256: "sha256:a4cefc2955b6790847a9604b3c0de32b654f2ff902b48e9eb76f9cfa3f175ff4" },
   { path: "src/payload.ts", sha256: "sha256:3274606c234ccbeaba20515203b9d124f18a955928b320c3bbea8bf59977673b" },
   { path: "src/probe-spec.ts", sha256: "sha256:bc8ac1423695dcc0d39e875b84979e90f9caf95c92579c1a56cd66fcbda13a20" },
-  { path: "src/registration.ts", sha256: "sha256:6566e0bed68c1ccc54f7d68d45f230b8fa75b5984ba5e2a7a8bda9014df95d93" }
+  { path: "src/registration.ts", sha256: "sha256:cbc61c27f26aa41cb25d1c455082f12b54e23e6ff465a932e3728569275a8529" }
 ]);
 
 /** Implementation hash of the checked-in adapter sources. */

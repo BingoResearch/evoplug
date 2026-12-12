@@ -31,10 +31,10 @@ export const OPENCODE_HOST_ID: HostId = "opencode";
 export const OPENCODE_HOST_VERSION = "2.1.4";
 
 /** Declared host-version compatibility range (closed-loop design §8, G8). */
-export const OPENCODE_SUPPORTED_RANGE = ">=2.1.4 <3.0.0";
+export const OPENCODE_SUPPORTED_RANGE = ">=2.0.32 <3.0.0";
 
 /** Host versions this repository has actually exercised. */
-export const OPENCODE_TESTED_VERSIONS: readonly string[] = Object.freeze(['2.1.4']);
+export const OPENCODE_TESTED_VERSIONS: readonly string[] = Object.freeze(['2.0.32', '2.1.4']);
 
 
 /**
@@ -121,7 +121,7 @@ export function computeImplementationHash(input: AdapterManifestInput): Hash {
  * sorted and relative to the adapter package root.
  */
 export const OPENCODE_IMPLEMENTATION_FILES: readonly AdapterManifestFile[] = Object.freeze([
-  { path: "runtime/entry.ts", sha256: "sha256:aebd683d2ec92f1d4748d232863c08723cd4da63dcebe4e41a5afec25720c82d" },
+  { path: "runtime/entry.ts", sha256: "sha256:d8b458fe4a9e07dbf9e56b858eb06e90181feea1d621a6a7ad5425a63491d0c1" },
   { path: "src/adapter.ts", sha256: "sha256:c2d4a771153f0906c4fde015098660f2c8dfa23cb37ce16af7cb84201106261e" },
   { path: "src/capabilities.ts", sha256: "sha256:92bfb99a7f7542baf8e45ad3c91b2aa1e45a7d3ff30c189c7e584d3aae1f10ef" },
   { path: "src/compaction-spec.ts", sha256: "sha256:07c5f22a41261f84ca36263c8080ecd88f2dc17ebd8ad79e1e111c8629a821eb" },
@@ -130,15 +130,15 @@ export const OPENCODE_IMPLEMENTATION_FILES: readonly AdapterManifestFile[] = Obj
   { path: "src/events.ts", sha256: "sha256:2b4e38558e5b9a3f3d5b56286df2e86a43a87621b9c6fbca580ee0b80feffa87" },
   { path: "src/facts.ts", sha256: "sha256:342038b5c8dbe4ed699a3a70e87b3b7331d789db025030973a86fccc87666e56" },
   { path: "src/generation-output.ts", sha256: "sha256:d2f3ae6c7c3207a311275ee01c8c6aae17aa00ffdbd1b7497fffceeed6e16789" },
-  { path: "src/generation-spec.ts", sha256: "sha256:e34c1046b07aeb47a403fc61ccb23843cd177e187abbedf237cea8bb73f02899" },
-  { path: "src/generation.ts", sha256: "sha256:523626e93113917db5fc056bfa72494a5aa819de964c4eccf8d185ba0467bffe" },
+  { path: "src/generation-spec.ts", sha256: "sha256:6e55f3a470aaa0844b3e661dff8288dafba9254776208662155577998c4de83f" },
+  { path: "src/generation.ts", sha256: "sha256:d0d3d3da0fed0ae89d48341fee438c4e11d6f6fec30927d32691d6eba932c2ea" },
   { path: "src/index.ts", sha256: "sha256:799c6cf753cac0f3ba9ff6c4f6e8cef338700994f6984ecf13e97fe0e0e8a46f" },
   { path: "src/node-types.d.ts", sha256: "sha256:d3a7fa60efde60e249fe3ce73ae514b655d2f14b79cef65b6716e1af2266eb4e" },
-  { path: "src/normalize.ts", sha256: "sha256:f08a73e2d9660939f2620dea4d0e4a47290640bbc7a1f6853c7a09eb00ce1c0a" },
+  { path: "src/normalize.ts", sha256: "sha256:556e9a03fb2c5f622820fcefc47a6f37b9cb35fbebb7d34da9bf9a1ace94fe36" },
   { path: "src/payload.ts", sha256: "sha256:78038369119c241c09be383e286b85e435c44fa5961956de991658792bd32c2d" },
-  { path: "src/probe-spec.ts", sha256: "sha256:f9019e080c753cb5743a683185d7c782876d92e3f485ef66d53cf08a2961cab0" },
-  { path: "src/registration.ts", sha256: "sha256:dc04ca236e6fdbfe64b9ac774e19beb1854cc15a8e58de8ad454d9c48aceb80d" },
-  { path: "src/tui-bridge.ts", sha256: "sha256:2994c2ea315e74da08377367bbc477d4e5f8bba3ce62650228c534b896f71190" }
+  { path: "src/probe-spec.ts", sha256: "sha256:1e503a479a692a85f6e0220404a243be9356795eab5f93789f5a8a36178173da" },
+  { path: "src/registration.ts", sha256: "sha256:ec7816cced2e8a8457ee1c3af2f3c2ac7d554877a66c75c911349769719a3152" },
+  { path: "src/tui-bridge.ts", sha256: "sha256:657df39dd3357c888725abf4074d7650d4ec3c88dda888c2a885381c31ced1fc" }
 ]);
 
 /** Frozen implementation hash of the checked-in adapter sources. */

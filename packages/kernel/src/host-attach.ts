@@ -11,7 +11,9 @@
  * Four write modes are supported:
  *
  *   - `managed_block` edits one DD-FND-102 marker block and never rewrites
- *     bytes outside it;
+ *     bytes outside it. HTML comment markers are used for JSON settings; a
+ *     `.toml` target uses `# rsi:managed:begin/end` comment markers so Codex
+ *     can keep `[mcp_servers.*]` in the user's own `config.toml`;
  *   - `whole_file` writes a file the product owns end to end;
  *   - `artifact_dir` writes a runtime artifact directory (entry, runtime
  *     dependencies, generated `manifest.json` and `config.json`) and records
@@ -31,7 +33,11 @@
  *   - detach is driven by the `install_path` rows of the install id, not by
  *     the current registry: a row is removed only when its current hash still
  *     equals `installed_hash`, a user-modified file is kept and reported as
- *     `modified_by_user`, and empty product directories are removed. A
+ *     `modified_by_user`, and empty product directories are removed. When no
+ *     other host/mode/config space is active in the same home the persisted
+ *     rows are authoritative even for paths the current descriptor no longer
+ *     declares; when another scope is active, ownership is proven by the
+ *     resolved target paths and an unresolved registry fails closed. A
  *     `json_merge` file is not removed as a whole: detach removes only the
  *     entries whose value still matches the resolved plan, preserves unrelated
  *     user additions, and reports `E_INSTALL_CONFLICT` when a managed entry was
@@ -57,6 +63,7 @@ import { randomUUID } from "node:crypto";
 import {
   closeSync,
   constants,
+  existsSync,
   fsyncSync,
   lstatSync,
   mkdirSync,
@@ -69,6 +76,7 @@ import {
   writeSync
 } from "node:fs";
 import { dirname, isAbsolute, join, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import type {
   ErrorCategory,
@@ -1133,6 +1141,69 @@ function readInstallPaths(
   return byPath;
 }
 
+interface InstallScopeRow extends SqlRow {
+  readonly host_id: string;
+  readonly mode: string;
+  readonly config_space: string;
+}
+
+function scopeKey(host_id: string, mode: string, config_space: string): string {
+  return `${host_id}/${mode}/${config_space}`;
+}
+
+/**
+ * Other `(host, mode, config_space)` bindings that may have written rows into
+ * the same install. `install_path` is keyed by `(install_id, path)` and has no
+ * host, mode or config-space column, so it is only safe to treat every row of
+ * the install as this request's own when no other binding is active.
+ *
+ * `adapter_registration` covers artifact targets; `managed_root` covers hosts
+ * that attach through managed blocks and never create a registration row. Both
+ * reads tolerate a database that predates the table.
+ */
+function readOtherActiveInstallScopes(
+  connection: SqliteConnection,
+  request: HostAttachRequest
+): Set<string> {
+  const requested = scopeKey(request.host_id, request.mode, request.config_space);
+  const scopes = new Set<string>();
+  const collect = (rows: readonly InstallScopeRow[]): void => {
+    for (const row of rows) {
+      const key = scopeKey(row.host_id, row.mode, row.config_space);
+      if (key !== requested) {
+        scopes.add(key);
+      }
+    }
+  };
+  try {
+    collect(
+      connection
+        .prepare<InstallScopeRow>(
+          `SELECT DISTINCT host_id, mode, config_space
+             FROM adapter_registration
+            WHERE state IN ('intent','applying','unknown','applied')`
+        )
+        .all()
+    );
+  } catch {
+    // A database without the HOST registration table has no row to consult.
+  }
+  try {
+    collect(
+      connection
+        .prepare<InstallScopeRow>(
+          `SELECT DISTINCT host_id, mode, config_space
+             FROM managed_root
+            WHERE state <> 'revoked'`
+        )
+        .all()
+    );
+  } catch {
+    // Managed roots are optional for callers that never enabled them.
+  }
+  return scopes;
+}
+
 function readActiveBackup(
   connection: SqliteConnection,
   installId: string,
@@ -2138,6 +2209,86 @@ function readConfigCreatedAt(current: HostFileState | null, now: number): number
   return now;
 }
 
+/** The kernel exits after this long without a session, lease or queued job. */
+export const KERNEL_IDLE_EXIT_MS = 1_800_000;
+
+interface RuntimeLaunchSpec {
+  readonly argv: readonly string[];
+  readonly cwd?: string;
+}
+
+function parseLaunchOverride(value: string | undefined): RuntimeLaunchSpec | null {
+  if (value === undefined || value.length === 0) return null;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (!isRecord(parsed)) return null;
+    const argv = parsed["argv"];
+    if (
+      !Array.isArray(argv) ||
+      argv.length === 0 ||
+      !argv.every((member) => typeof member === "string" && member.length > 0)
+    ) {
+      return null;
+    }
+    const cwd = parsed["cwd"];
+    if (cwd !== undefined && (typeof cwd !== "string" || !isAbsolute(cwd))) {
+      return null;
+    }
+    return { argv: argv as string[], ...(cwd === undefined ? {} : { cwd }) };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Finds `<package root>/apps/<app>/dist/main.js` by walking up from this
+ * module. The compiled kernel lives at `packages/kernel/dist`, and the release
+ * package keeps both apps at the package root, so one resolver works in both
+ * layouts.
+ */
+function findAppMain(app: "cli" | "kernel"): string | null {
+  let current = dirname(fileURLToPath(import.meta.url));
+  for (;;) {
+    const candidate = join(current, "apps", app, "dist", "main.js");
+    if (existsSync(candidate)) return candidate;
+    const parent = dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
+}
+
+/**
+ * Attach records how to start the kernel and the CLI. Neither argv contains a
+ * credential; the kernel reads Jev material from config or stdin. Tests can
+ * override both with `EVOPLUG_KERNEL_LAUNCH_JSON` / `EVOPLUG_CLI_LAUNCH_JSON`.
+ */
+function resolveKernelLaunch(home: string): RuntimeLaunchSpec | null {
+  const override = parseLaunchOverride(process.env["EVOPLUG_KERNEL_LAUNCH_JSON"]);
+  if (override !== null) return override;
+  const main = findAppMain("kernel");
+  if (main === null) return null;
+  return {
+    argv: [
+      process.execPath,
+      main,
+      "serve",
+      "--home",
+      home,
+      "--idle-exit-ms",
+      String(KERNEL_IDLE_EXIT_MS)
+    ],
+    cwd: home
+  };
+}
+
+function resolveCliLaunch(home: string): RuntimeLaunchSpec | null {
+  const override = parseLaunchOverride(process.env["EVOPLUG_CLI_LAUNCH_JSON"]);
+  if (override !== null) return override;
+  const main = findAppMain("cli");
+  if (main === null) return null;
+  return { argv: [process.execPath, main], cwd: home };
+}
+
 function buildRuntimeConfig(input: {
   readonly descriptor: AdapterDescriptor;
   readonly plan: HostAttachTargetPlan;
@@ -2147,6 +2298,8 @@ function buildRuntimeConfig(input: {
   readonly created_at: number;
   readonly host_version?: string | null;
 }): { readonly config: { readonly [key: string]: JsonValue }; readonly config_hash: Hash } {
+  const kernelLaunch = resolveKernelLaunch(input.home_root);
+  const cli = resolveCliLaunch(input.home_root);
   const config = toJsonValue({
     schema_version: HOST_RUNTIME_CONFIG_SCHEMA,
     host_id: input.descriptor.host_id,
@@ -2172,6 +2325,8 @@ function buildRuntimeConfig(input: {
       path: join(input.home_root, "logs", "host-runtime.log"),
       level: "info"
     },
+    ...(kernelLaunch === null ? {} : { kernel_launch: kernelLaunch }),
+    ...(cli === null ? {} : { cli }),
     created_at: input.created_at
   });
   if (!isJsonObject(config)) {
@@ -2546,10 +2701,22 @@ function simulateSingle(input: {
     if (selector === null) {
       return err(fieldError("E_SCHEMA", "marker_id", "managed_block_requires_marker"));
     }
+    const toml = isTomlManagedBlock(plan);
     const currentBytes = input.current?.bytes ?? emptyBytes();
-    const existing = findBlock(currentBytes, selector);
+    const existing = toml
+      ? findTomlBlock(currentBytes, selector)
+      : findBlock(currentBytes, selector);
     if (!existing.ok) {
       return existing;
+    }
+    if (toml && tomlTableConflict(currentBytes, contentBytes)) {
+      return err(
+        attachError("E_INSTALL_CONFLICT", "host_attach_managed_block", {
+          kind: "conflict",
+          current_hash: hashBytes(currentBytes),
+          expected_hash: managedBlockHash(selector, contentBytes)
+        })
+      );
     }
     const installedHash = managedBlockHash(selector, contentBytes);
     if (existing.value !== null && existing.value.block_hash === installedHash) {
@@ -2579,12 +2746,19 @@ function simulateSingle(input: {
         registration_hash: null
       });
     }
-    const edited = applyManagedBlockEdit({
-      bytes: currentBytes,
-      selector,
-      block_action: existing.value === null ? "attach" : "update",
-      content: contentBytes
-    });
+    const edited = toml
+      ? applyTomlManagedBlockEdit({
+          bytes: currentBytes,
+          selector,
+          block_action: existing.value === null ? "attach" : "update",
+          content: contentBytes
+        })
+      : applyManagedBlockEdit({
+          bytes: currentBytes,
+          selector,
+          block_action: existing.value === null ? "attach" : "update",
+          content: contentBytes
+        });
     if (!edited.ok) {
       return edited;
     }
@@ -3068,6 +3242,291 @@ function findBlock(
   }
   return ok(blocks[0] ?? null);
 }
+
+/* ------------------------------------------------------------------ */
+/* TOML managed blocks                                                 */
+/* ------------------------------------------------------------------ */
+
+/**
+ * TOML has no HTML comments, so a `config.toml` block uses `#` comments:
+ *
+ *   # rsi:managed:begin codex/mcp-confirm
+ *   [mcp_servers.evoplug_confirm]
+ *   ...
+ *   # rsi:managed:end codex/mcp-confirm
+ *
+ * The grammar matches the HTML form byte for byte apart from the comment
+ * prefix. Codex's TOML parser drops comment lines, so the block does not
+ * change the meaning of any bytes outside it.
+ */
+const TOML_BEGIN_PREFIX = "# rsi:managed:begin ";
+const TOML_END_PREFIX = "# rsi:managed:end ";
+
+interface TomlBlockSpan {
+  readonly selector: string;
+  readonly begin_start: number;
+  readonly content_start: number;
+  readonly end_start: number;
+  readonly end_end: number;
+  readonly content_hash: Hash;
+  readonly block_hash: Hash;
+}
+
+function bytesToByteString(bytes: Uint8Array): string {
+  let text = "";
+  const chunk = 8192;
+  for (let offset = 0; offset < bytes.length; offset += chunk) {
+    text += String.fromCharCode(...bytes.subarray(offset, offset + chunk));
+  }
+  return text;
+}
+
+function concatByteParts(parts: readonly Uint8Array[]): Uint8Array {
+  let length = 0;
+  for (const part of parts) {
+    length += part.length;
+  }
+  const out = new Uint8Array(length);
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.length;
+  }
+  return out;
+}
+
+function parseTomlManagedBlocks(
+  bytes: Uint8Array
+): Result<readonly TomlBlockSpan[], ErrorEnvelope> {
+  const text = bytesToByteString(bytes);
+  const blocks: TomlBlockSpan[] = [];
+  const seen = new Set<string>();
+  let pending: { selector: string; beginStart: number; contentStart: number } | null = null;
+  let lineStart = 0;
+  for (;;) {
+    const lf = text.indexOf("\n", lineStart);
+    const rawEnd = lf === -1 ? text.length : lf + 1;
+    let bodyEnd = lf === -1 ? text.length : lf;
+    if (lf !== -1 && bodyEnd > lineStart && text.charCodeAt(bodyEnd - 1) === 0x0d) {
+      bodyEnd -= 1;
+    }
+    const line = text.slice(lineStart, bodyEnd);
+    const isBegin = line.startsWith(TOML_BEGIN_PREFIX);
+    const isEnd = line.startsWith(TOML_END_PREFIX);
+    if (isBegin || isEnd) {
+      const prefix = isBegin ? TOML_BEGIN_PREFIX : TOML_END_PREFIX;
+      const selector = line.slice(prefix.length).trim();
+      const valid = validateBlockSelector(selector);
+      if (!valid.ok) {
+        return valid;
+      }
+      if (isBegin) {
+        if (lf === -1) {
+          return err(fieldError("E_BLOCK_MALFORMED", "begin-line", "line_end_required"));
+        }
+        if (pending !== null) {
+          return err(fieldError("E_BLOCK_AMBIGUOUS", "block", "nested_or_overlapping"));
+        }
+        pending = { selector, beginStart: lineStart, contentStart: rawEnd };
+      } else {
+        if (pending === null) {
+          return err(fieldError("E_BLOCK_MALFORMED", "end-line", "orphan_end"));
+        }
+        if (pending.selector !== selector) {
+          return err(fieldError("E_BLOCK_MALFORMED", "end-line", "selector_mismatch"));
+        }
+        if (seen.has(selector)) {
+          return err(fieldError("E_BLOCK_AMBIGUOUS", "block", "duplicate_selector"));
+        }
+        seen.add(selector);
+        const content = bytes.subarray(pending.contentStart, lineStart);
+        blocks.push({
+          selector,
+          begin_start: pending.beginStart,
+          content_start: pending.contentStart,
+          end_start: lineStart,
+          end_end: rawEnd,
+          content_hash: hashBytes(content),
+          block_hash: managedBlockHash(selector, content)
+        });
+        pending = null;
+      }
+    }
+    if (lf === -1) {
+      break;
+    }
+    lineStart = rawEnd;
+  }
+  if (pending !== null) {
+    return err(fieldError("E_BLOCK_MALFORMED", "begin-line", "missing_end"));
+  }
+  return ok(blocks);
+}
+
+function findTomlBlock(
+  bytes: Uint8Array,
+  selector: string
+): Result<TomlBlockSpan | null, ErrorEnvelope> {
+  const parsed = parseTomlManagedBlocks(bytes);
+  if (!parsed.ok) {
+    return parsed;
+  }
+  const blocks = parsed.value.filter((block) => block.selector === selector);
+  if (blocks.length > 1) {
+    return err(fieldError("E_BLOCK_AMBIGUOUS", "block", "duplicate_selector"));
+  }
+  return ok(blocks[0] ?? null);
+}
+
+function validateTomlBlockContent(content: Uint8Array): Result<Uint8Array, ErrorEnvelope> {
+  try {
+    new TextDecoder("utf-8", { fatal: true }).decode(content);
+  } catch {
+    return err(fieldError("E_BLOCK_CONTENT", "new_content", "valid_utf8"));
+  }
+  if (content.length > 0 && content[content.length - 1] !== 0x0a) {
+    return err(fieldError("E_BLOCK_CONTENT", "new_content", "ends_with_line_end"));
+  }
+  const text = bytesToByteString(content);
+  let lineStart = 0;
+  for (;;) {
+    const lf = text.indexOf("\n", lineStart);
+    const bodyEnd = lf === -1 ? text.length : lf;
+    const line = text.slice(lineStart, bodyEnd).replace(/\r$/, "");
+    if (line.startsWith(TOML_BEGIN_PREFIX) || line.startsWith(TOML_END_PREFIX)) {
+      return err(fieldError("E_BLOCK_CONTENT", "new_content", "no_marker_lines"));
+    }
+    if (lf === -1) {
+      break;
+    }
+    lineStart = lf + 1;
+  }
+  return ok(content);
+}
+
+function applyTomlManagedBlockEdit(input: {
+  readonly bytes: Uint8Array;
+  readonly selector: string;
+  readonly block_action: "attach" | "update" | "detach";
+  readonly content: Uint8Array | null;
+}): Result<{ readonly bytes: Uint8Array }, ErrorEnvelope> {
+  const selector = validateBlockSelector(input.selector);
+  if (!selector.ok) {
+    return selector;
+  }
+  const parsed = parseTomlManagedBlocks(input.bytes);
+  if (!parsed.ok) {
+    return parsed;
+  }
+  const existing = parsed.value.filter((block) => block.selector === input.selector);
+  if (existing.length > 1) {
+    return err(fieldError("E_BLOCK_AMBIGUOUS", "block", "duplicate_selector"));
+  }
+  const block = existing[0] ?? null;
+  if (input.block_action === "detach") {
+    if (block === null) {
+      return err(fieldError("E_BLOCK_STATE", "block_selector", "detach_requires_existing"));
+    }
+    if (input.content !== null) {
+      return err(fieldError("E_BLOCK_CONTENT", "new_content", "null_for_detach"));
+    }
+    return ok({
+      bytes: concatByteParts([
+        input.bytes.subarray(0, block.begin_start),
+        input.bytes.subarray(block.end_end)
+      ])
+    });
+  }
+  if (input.content === null) {
+    return err(fieldError("E_BLOCK_CONTENT", "new_content", "required"));
+  }
+  const content = validateTomlBlockContent(input.content);
+  if (!content.ok) {
+    return content;
+  }
+  if (input.block_action === "update") {
+    if (block === null) {
+      return err(fieldError("E_BLOCK_STATE", "block_selector", "update_requires_existing"));
+    }
+    return ok({
+      bytes: concatByteParts([
+        input.bytes.subarray(0, block.content_start),
+        content.value,
+        input.bytes.subarray(block.end_start)
+      ])
+    });
+  }
+  if (block !== null) {
+    return err(fieldError("E_BLOCK_STATE", "block_selector", "attach_requires_absent"));
+  }
+  if (input.bytes.length > 0 && input.bytes[input.bytes.length - 1] !== 0x0a) {
+    return err(fieldError("E_BLOCK_STATE", "target_file", "empty_or_line_end"));
+  }
+  const head = encodeContent(`${TOML_BEGIN_PREFIX}${input.selector}\n`);
+  const tail = encodeContent(`${TOML_END_PREFIX}${input.selector}\n`);
+  return ok({ bytes: concatByteParts([input.bytes, head, content.value, tail]) });
+}
+
+/** Table headers declared by a managed block body, in source order. */
+function tomlTableHeaders(content: Uint8Array): readonly string[] {
+  const text = bytesToByteString(content);
+  const headers: string[] = [];
+  for (const line of text.split("\n")) {
+    const match = /^\s*\[([^\[\]]+)\]\s*(?:#.*)?$/.exec(line);
+    if (match !== null) {
+      headers.push((match[1] as string).trim());
+    }
+  }
+  return headers;
+}
+
+/**
+ * Rejects an attach when the same TOML table already exists outside the
+ * managed block. Codex fails the whole config on a duplicate table, so this is
+ * a real conflict rather than something to merge.
+ */
+function tomlTableConflict(
+  bytes: Uint8Array,
+  content: Uint8Array
+): boolean {
+  const parsed = parseTomlManagedBlocks(bytes);
+  if (!parsed.ok) {
+    return false;
+  }
+  let outside = "";
+  let cursor = 0;
+  for (const block of parsed.value) {
+    outside += `${bytesToByteString(bytes.subarray(cursor, block.begin_start))}\n`;
+    cursor = block.end_end;
+  }
+  outside += bytesToByteString(bytes.subarray(cursor));
+  for (const header of tomlTableHeaders(content)) {
+    const escaped = header.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&").replace(/\s+/gu, "\\s*");
+    const table = new RegExp(`^\\s*\\[\\s*${escaped}\\s*\\]`, "mu");
+    if (table.test(outside)) {
+      return true;
+    }
+  }
+  const root = tomlTableHeaders(content)
+    .map((header) => header.split(".")[0] ?? "")
+    .filter((name) => name.length > 0);
+  for (const name of new Set(root)) {
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+    if (new RegExp(`^\\s*${escaped}\\s*=`, "mu").test(outside)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isTomlManagedBlock(plan: HostAttachTargetPlan): boolean {
+  return plan.write_mode === "managed_block" && plan.path.endsWith(".toml");
+}
+
+function isTomlManagedBlockPath(path: string): boolean {
+  return path.endsWith(".toml");
+}
+
 
 /* ------------------------------------------------------------------ */
 /* Attach                                                              */
@@ -3990,18 +4449,56 @@ async function detach(
     return err(internalError("kernel.host_detach_clock"));
   }
   const rows = readInstallPaths(deps.connection, manifest.install_id);
-  const directories = new Set(
-    [...rows.values()].filter((row) => row.kind === "directory").map((row) => row.path)
-  );
-
   const productRoot = manifest.install_root.replace(/[\\/]+$/u, "");
-  const orderedRows = [...rows.values()].filter(
+  const candidateRows = [...rows.values()].filter(
     (row) =>
       row.state !== "removed" &&
       row.state !== "restored" &&
       // Product installation rows belong to `uninstall`, not host detach.
       !(productRoot !== null && (row.path === productRoot || row.path.startsWith(productRoot + sep)))
   );
+
+  // `install_path` is the durable record of what attach wrote and is
+  // authoritative for this install, but it is keyed by `(install_id, path)`
+  // and carries no host, mode or config-space column. Two situations:
+  //
+  //   - No other binding shares the install. Every row was written by this
+  //     request's host, including legacy rows and rows whose target the current
+  //     descriptor no longer declares, so all rows are ours even when the
+  //     registry cannot resolve the path any more.
+  //   - Another binding is active in the same home. The current target paths
+  //     are then the only proof of ownership; with no resolved target the
+  //     detach stays fail-closed instead of over-removing.
+  const otherScopes = readOtherActiveInstallScopes(deps.connection, request);
+  const ownedPaths = [...identity.targets_by_path.values()].map((plan) => plan.path);
+  let ownedRows: readonly InstallPathRow[];
+  if (otherScopes.size === 0) {
+    ownedRows = candidateRows;
+  } else {
+    if (ownedPaths.length === 0) {
+      return err(
+        makeErrorEnvelope({
+          code: "E_UNSUPPORTED",
+          category: "policy",
+          message_key: "error.e_unsupported",
+          stage: "host.detach",
+          details: {
+            kind: "field",
+            path: "host",
+            rule: `detach_identity_unresolved:${request.host_id}/${request.config_space}`
+          }
+        })
+      );
+    }
+    ownedRows = candidateRows.filter((row) =>
+      ownedPaths.some((owned) => row.path === owned || row.path.startsWith(owned + sep))
+    );
+  }
+  const directories = new Set(
+    ownedRows.filter((row) => row.kind === "directory").map((row) => row.path)
+  );
+
+  const orderedRows = [...ownedRows];
   orderedRows.sort((left, right) => {
     if (left.kind === "directory" && right.kind !== "directory") {
       return 1;
@@ -4114,7 +4611,10 @@ async function detach(
         });
         continue;
       }
-      const existing = findBlock(current.bytes, selector);
+      const tomlBlock = isTomlManagedBlockPath(row.path);
+      const existing = tomlBlock
+        ? findTomlBlock(current.bytes, selector)
+        : findBlock(current.bytes, selector);
       if (!existing.ok) {
         return existing;
       }
@@ -4146,12 +4646,19 @@ async function detach(
         });
         continue;
       }
-      const edited = applyManagedBlockEdit({
-        bytes: current.bytes,
-        selector,
-        block_action: "detach",
-        content: null
-      });
+      const edited = tomlBlock
+        ? applyTomlManagedBlockEdit({
+            bytes: current.bytes,
+            selector,
+            block_action: "detach",
+            content: null
+          })
+        : applyManagedBlockEdit({
+            bytes: current.bytes,
+            selector,
+            block_action: "detach",
+            content: null
+          });
       if (!edited.ok) {
         return edited;
       }
@@ -4574,6 +5081,10 @@ async function detach(
     }
   }
 
+  // A partial detach still owns files or entries the user must resolve. The
+  // applied registration is what lets a later retry find the host again, so it
+  // is left in place instead of being consumed by this attempt.
+  const detachIncomplete = failures.size > 0 || acts.some((action) => action.conflict);
   let registrationHash: Hash | null = null;
   let registrationConflict = false;
   const runner = createTransactionRunner(deps.connection);
@@ -4595,6 +5106,9 @@ async function detach(
         }
       }
       touchManifest(tx, manifest.install_id, now);
+      if (detachIncomplete) {
+        return null;
+      }
       const applied = readAppliedRegistrations(deps.connection, request);
       if (applied.length > 1) {
         registrationConflict = true;

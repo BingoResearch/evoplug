@@ -18,6 +18,7 @@
 import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 
 import { canonicalHash, compareUtf8, type Hash } from "@evoplug/core";
+import { toolCwdMember, toolExitCodeMember } from "@evoplug/adapter-kit";
 
 import { adapterErr, adapterOk } from "./contract.js";
 import type {
@@ -355,7 +356,8 @@ function toolCallParts(raw: RawHostEvent, view: CodexPayloadView): AdapterResult
       tool_call_id: callId,
       ...(parent === undefined ? {} : { parent_tool_call_id: parent }),
       tool_name: toolName,
-      arguments_ref: valueMemberRef(view, ["tool_input", "arguments", "args", "input"])
+      arguments_ref: valueMemberRef(view, ["tool_input", "arguments", "args", "input"]),
+      cwd: toolCwdMember(view.record)
     },
     originHint: "host_auto",
     rejections: [],
@@ -375,7 +377,8 @@ function toolResultParts(raw: RawHostEvent, view: CodexPayloadView): AdapterResu
       kind: "tool.result",
       tool_call_id: callId,
       status: toolResultStatus(view),
-      text_ref: textMemberRef(view, ["tool_response", "result", "output", "content", "text"])
+      text_ref: textMemberRef(view, ["tool_response", "result", "output", "content", "text"]),
+      exit_code: toolExitCodeMember(view.record)
     },
     originHint: "host_auto",
     rejections: []

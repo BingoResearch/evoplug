@@ -15,7 +15,7 @@ import { equalVersionBinding } from "../version-binding.js";
 import { compareUtf8, sortUtf8 } from "../canonical.js";
 import type { VersionBinding } from "../version-binding.js";
 import type { SourceRef } from "../source-ref.js";
-import { MAX_SOURCE_REFS } from "./constants.js";
+import { MAX_ISSUES_PER_DISCOVERY, MAX_SOURCE_REFS } from "./constants.js";
 import { builtinTemplateMap, registryTemplateBodies, renderTemplate, requireTemplateFromRegistry } from "./templates.js";
 import { QpDomainError } from "./issue_repository.js";
 import { failureCode, qpFailure, type FailureCode } from "./errors.js";
@@ -44,6 +44,7 @@ import {
   type JudgmentRouteStore
 } from "./judgment_route.js";
 import { isEvidenceIndexSnapshot } from "./ports.js";
+import type { QpIssueIdentityLookupPort, QpPriorPlanReadPort, QpPriorPlanRef, QpWorkCursor } from "./ports.js";
 import type {
   JudgeState,
   JudgmentRouteDraft,
@@ -85,6 +86,19 @@ export interface QuestionPlannerDeps {
    * result carries.
    */
   routes?: JudgmentRouteStore;
+  /**
+   * Durable prior-plan reader. When supplied, `plan` supersedes every prior
+   * active plan through paged reads, including plans written by a previous
+   * repository instance. The in-memory `knownIssuePlans` index is only a
+   * dedupe cache and never the source of truth for restart recovery.
+   */
+  prior_plans?: QpPriorPlanReadPort;
+  /**
+   * Durable issue identity lookup for discovery. When supplied, a candidate
+   * whose scope+issue_key already has an active issue reuses that issue instead
+   * of appending a second propose; a terminal issue suppresses the candidate.
+   */
+  issue_identity?: QpIssueIdentityLookupPort;
 }
 
 export interface QuestionPlanner {
@@ -185,6 +199,11 @@ function transitionIdFor(prefix: string, issue_id: string): string {
   const ulid = issue_id.startsWith("issue:") ? issue_id.slice("issue:".length) : issue_id;
   return `${prefix}:${ulid}`.slice(0, 128);
 }
+
+/** Durable prior-plan paging reuses the discovery page bound. */
+const MAX_PRIOR_PLANS_PER_PAGE = MAX_ISSUES_PER_DISCOVERY;
+/** Hard page bound so an overflowing scope fails closed instead of stopping. */
+const MAX_PRIOR_PLAN_PAGES = MAX_ISSUES_PER_DISCOVERY;
 
 const CONFIRMATION_KINDS: readonly ConfirmationEvidence["kind"][] = Object.freeze([
   "human_input",
@@ -611,6 +630,27 @@ class QuestionPlannerImpl implements QuestionPlanner {
     const issues: Issue[] = [];
     const errors = [...discovered.errors];
     for (const candidate of discovered.issues) {
+      const identity = this.deps.issue_identity;
+      if (identity !== undefined) {
+        const match = identity.findIssue({
+          binding: input.binding,
+          issue_key: candidate.issue_key
+        });
+        if (!match.ok) {
+          return {
+            status: "rejected",
+            issues: [],
+            proposed_count: 0,
+            errors: [failureCode(match.error.code)]
+          };
+        }
+        if (match.value !== null) {
+          if (match.value.kind === "active") {
+            issues.push(match.value.issue);
+          }
+          continue;
+        }
+      }
       const transition_id = transitionIdFor("propose", candidate.issue_id);
       const proposed: Issue = {
         ...candidate,
@@ -838,14 +878,59 @@ class QuestionPlannerImpl implements QuestionPlanner {
       }
       case "coverage_gap": {
         const coverage = snapshot.getCoverageSnapshot({ binding, watermark: binding.watermark });
-        const covered = coverage.missing.some(
-          (entry) =>
-            entry.requirement_id === confirmation.requirement_id &&
-            confirmation.missing_codes.includes(entry.code)
+        if (
+          typeof coverage.snapshot_id !== "string" ||
+          coverage.snapshot_id.length === 0 ||
+          coverage.snapshot_id !== confirmation.coverage_snapshot_id
+        ) {
+          throw new QpDomainError(
+            qpFailure("E_CONFIRMATION_EVIDENCE_INSUFFICIENT", "confirm", {
+              reason: "coverage_snapshot_id"
+            })
+          );
+        }
+        if (!issue.requirement_ids.includes(confirmation.requirement_id)) {
+          throw new QpDomainError(
+            qpFailure("E_CONFIRMATION_EVIDENCE_INSUFFICIENT", "confirm", {
+              reason: "requirement_scope"
+            })
+          );
+        }
+        const requirements = snapshot.listRequirements({ binding, watermark: binding.watermark });
+        const requirementView = requirements.find(
+          (requirement) => requirement.requirement_id === confirmation.requirement_id
         );
-        if (!covered) {
+        if (requirementView === undefined) {
+          throw new QpDomainError(qpFailure("E_REQUIREMENT_UNKNOWN", "confirm"));
+        }
+        // Every declared code must be a current gap for this requirement; a
+        // mixed list cannot smuggle an absent code through one match.
+        const matching = coverage.missing.filter(
+          (entry) => entry.requirement_id === confirmation.requirement_id
+        );
+        const availableCodes = new Set(matching.map((entry) => entry.code));
+        if (
+          confirmation.missing_codes.length === 0 ||
+          !confirmation.missing_codes.every((code) => availableCodes.has(code))
+        ) {
           throw new QpDomainError(
             qpFailure("E_CONFIRMATION_EVIDENCE_INSUFFICIENT", "confirm", { reason: "coverage_gap" })
+          );
+        }
+        // The coverage kind only accepts refs from the issue, this
+        // requirement's own statement/sources, or its matching missing
+        // entries. Other kinds keep their existing frozen-ref contract.
+        const allowedRefs = new Set<SourceRef>([
+          ...issue.source_refs,
+          requirementView.statement_ref,
+          ...requirementView.source_refs,
+          ...matching.flatMap((entry) => entry.source_refs)
+        ]);
+        if (!confirmation.source_refs.every((ref) => allowedRefs.has(ref))) {
+          throw new QpDomainError(
+            qpFailure("E_CONFIRMATION_EVIDENCE_INSUFFICIENT", "confirm", {
+              reason: "coverage_gap_refs"
+            })
           );
         }
         break;
@@ -1766,9 +1851,12 @@ class QuestionPlannerImpl implements QuestionPlanner {
         planning_idempotency_key: buildPlanIdempotencyKey(built)
       });
       this.planByIssue.set(issue.issue_id, result.plan.plan_id);
-      if (!result.deduplicated) {
-        this.supersedePreviousPlans(issue, result.plan.plan_id);
-      }
+      // A deduplicated retry can still follow a crash between `putPlan` and
+      // the supersede pass. The durable reader makes the postcondition
+      // independent of that window; the in-memory index is only a dedupe cache.
+      // The query uses the current planning binding, not the issue's creation
+      // binding, so plans written at older watermarks remain reachable.
+      this.supersedePreviousPlans(issue, result.plan.plan_id, input.binding);
       rememberIssuePlan(this.deps.plans, issue.issue_key, result.plan.plan_id);
       return {
         status: "planned",
@@ -1799,13 +1887,35 @@ class QuestionPlannerImpl implements QuestionPlanner {
   }
 
   /** Marks every earlier active plan for the same issue `superseded`. */
-  private supersedePreviousPlans(issue: Issue, current_plan_id: string): void {
+  private supersedePreviousPlans(
+    issue: Issue,
+    current_plan_id: string,
+    binding: VersionBinding
+  ): void {
+    // true = proven by the durable reader; false = in-memory dedupe cache only.
+    const candidates = new Map<string, boolean>();
     for (const planId of knownIssuePlans(this.deps.plans, issue.issue_key)) {
+      candidates.set(planId, false);
+    }
+    if (this.deps.prior_plans !== undefined) {
+      this.collectDurablePriorPlanIds(issue, binding, this.deps.prior_plans, candidates);
+    }
+    for (const [planId, durable] of candidates) {
       if (planId === current_plan_id) {
         continue;
       }
       const state = this.deps.plans.getPlanState(planId);
-      if (state === null || state.state !== "active") {
+      if (state === null) {
+        if (durable) {
+          throw new QpDomainError(
+            qpFailure("E_PERSISTENCE_INTEGRITY", "plan_state", {
+              reason: "durable_prior_plan_missing"
+            })
+          );
+        }
+        continue;
+      }
+      if (state.state !== "active") {
         continue;
       }
       this.deps.plans.appendPlanState({
@@ -1813,10 +1923,82 @@ class QuestionPlannerImpl implements QuestionPlanner {
         expected_state_seq: state.state_seq,
         state: "superseded",
         reason_code: null,
-        task_id: issue.binding.task_id,
-        branch_id: issue.binding.branch_id
+        task_id: binding.task_id,
+        branch_id: binding.branch_id
       });
     }
+  }
+
+  /**
+   * Pages the durable prior plans for one issue into `target`.
+   *
+   * Every page is bounded; a malformed page, a stalled cursor, a non-advancing
+   * page or more than the hard page bound is a typed failure, never a silently
+   * partial set.
+   */
+  private collectDurablePriorPlanIds(
+    issue: Issue,
+    binding: VersionBinding,
+    reader: QpPriorPlanReadPort,
+    target: Map<string, boolean>
+  ): void {
+    let after: QpWorkCursor | undefined;
+    for (let pageNumber = 0; pageNumber < MAX_PRIOR_PLAN_PAGES; pageNumber += 1) {
+      const page = reader.priorPlans({
+        binding,
+        issue_id: issue.issue_id,
+        issue_key: issue.issue_key,
+        limit: MAX_PRIOR_PLANS_PER_PAGE,
+        ...(after === undefined ? {} : { after })
+      });
+      if (!page.ok) {
+        throw new QpDomainError(page.error);
+      }
+      const items = page.value.items;
+      if (items.length > MAX_PRIOR_PLANS_PER_PAGE) {
+        throw new QpDomainError(
+          qpFailure("E_SCHEMA", "plan_state", { field: "prior_plan_page_size" })
+        );
+      }
+      let previous: QpPriorPlanRef | undefined;
+      for (const ref of items) {
+        if (previous !== undefined && !(ref.plan_id > previous.plan_id)) {
+          throw new QpDomainError(
+            qpFailure("E_SCHEMA", "plan_state", { field: "prior_plan_page_order" })
+          );
+        }
+        target.set(ref.plan_id, true);
+        previous = ref;
+      }
+      const next = page.value.next;
+      if (next === null) {
+        return;
+      }
+      const last = items[items.length - 1];
+      if (last === undefined) {
+        throw new QpDomainError(
+          qpFailure("E_SCHEMA", "plan_state", { field: "prior_plan_page_empty" })
+        );
+      }
+      if (next.issue_id !== issue.issue_id || next.plan_id !== last.plan_id) {
+        throw new QpDomainError(
+          qpFailure("E_SCHEMA", "plan_state", { field: "prior_plan_cursor" })
+        );
+      }
+      if (after !== undefined && next.plan_id <= after.plan_id) {
+        throw new QpDomainError(
+          qpFailure("E_PLAN_STATE_CONFLICT", "plan_state", {
+            reason: "prior_plan_cursor_stalled"
+          })
+        );
+      }
+      after = next;
+    }
+    throw new QpDomainError(
+      qpFailure("E_PLAN_STATE_CONFLICT", "plan_state", {
+        reason: "prior_plan_pages_exceeded"
+      })
+    );
   }
 
   /** Marks every active plan for the issue's key as `stale_goal`. */

@@ -32,10 +32,10 @@ export const OMP_HOST_ID: HostId = "oh-my-pi";
 export const OMP_HOST_VERSION = "18.12.3";
 
 /** Declared host-version compatibility range (closed-loop design §8, G8). */
-export const OMP_SUPPORTED_RANGE = ">=18.12.3 <19.0.0";
+export const OMP_SUPPORTED_RANGE = ">=18.11.3 <19.0.0";
 
 /** Host versions this repository has actually exercised. */
-export const OMP_TESTED_VERSIONS: readonly string[] = Object.freeze(['18.12.3']);
+export const OMP_TESTED_VERSIONS: readonly string[] = Object.freeze(['18.11.3', '18.12.3']);
 
 
 /** Source baseline from the OMP install/observation table. */
@@ -109,7 +109,7 @@ export function computeImplementationHash(input: AdapterManifestInput): Hash {
  * sorted and relative to the adapter package root.
  */
 export const OMP_IMPLEMENTATION_FILES: readonly AdapterManifestFile[] = Object.freeze([
-  { path: "runtime/entry.ts", sha256: "sha256:9800c23b48fb40860b4c22336f025a94194daa0f9d983d0b3255075a2b5f4e25" },
+  { path: "runtime/entry.ts", sha256: "sha256:41d5430977126e8a4a2152562239834a6fe0b5754bbb93f0cd95ce4009390a4a" },
   { path: "src/adapter.ts", sha256: "sha256:42f050565221253032bc904e6e934df0decf4b839774b4abf5b4572c122366d2" },
   { path: "src/capabilities.ts", sha256: "sha256:6ec15c1fce2cf070c168a9b30a28db00ff9f8bcad4e40a1aae53af7b3d60954d" },
   { path: "src/compaction-spec.ts", sha256: "sha256:534d9999caca3ba7887173c3ca2d8324b6c40b0e5a2e363968f9272231d23a48" },
@@ -117,10 +117,10 @@ export const OMP_IMPLEMENTATION_FILES: readonly AdapterManifestFile[] = Object.f
   { path: "src/descriptor.ts", sha256: "sha256:573a84992db86503b0aeb01423dc4162f47505d8bed8a690ae306d4844ad850c" },
   { path: "src/events.ts", sha256: "sha256:6af132b4a1e1149f380286032e85d75f75610b19741bfbe3d17612e91d798c27" },
   { path: "src/facts.ts", sha256: "sha256:eba6e4f3eb94f363b59fd0ac8a6dfcf15d84c3adb414aa375a7650d7ac626a11" },
-  { path: "src/generation-spec.ts", sha256: "sha256:8fe5af2cebe3968e4f84cee07572db75b3a9ce374d45be1896742b2584b2a7ee" },
+  { path: "src/generation-spec.ts", sha256: "sha256:b2fdfd17c71983368aaddb6b12c3f7df008ece4a373607bdf6655ddc3a509a5a" },
   { path: "src/index.ts", sha256: "sha256:a0add0e664a0577d782cc96d4926c8d1f2bf04db3a302c22007c85f6d2564ca2" },
   { path: "src/node-types.d.ts", sha256: "sha256:430e1a652d653f3fd2898cb51e4309fdc698082cdd9b02ff56b61dbf3e1e88aa" },
-  { path: "src/normalize.ts", sha256: "sha256:71f20719cbdc3429dd8d9fa318a81e46dab865540f5e6cc6844c7356d2041525" },
+  { path: "src/normalize.ts", sha256: "sha256:adb8a84dc28ddfacd2ad7de10d3e9266e97de82178f41c8ec9d57edb2867c826" },
   { path: "src/payload.ts", sha256: "sha256:c98a74100ffff6b02317af6d824edb159c88618a761369ddffe6e14be03f4cd6" },
   { path: "src/probe-spec.ts", sha256: "sha256:e3d1cbd727f4686674966376198d1ad86a4a49026fc6815507fc685a26ef744c" },
   { path: "src/registration.ts", sha256: "sha256:dba21ad2a6c9a7cf34f205bee8707cb66937d15e58075a08d495a5db9573ec87" }

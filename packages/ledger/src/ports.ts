@@ -252,6 +252,21 @@ export interface LedgerIdentityReadPort {
 /* Ledger projection read ports                                        */
 /* ------------------------------------------------------------------ */
 
+/**
+ * Authoritative current scope for one task/branch.
+ *
+ * The caller names only the task and branch; the port returns the committed
+ * six-field binding from the branch's latest input. A caller-supplied
+ * watermark is never an input, so a global receipt from another scope cannot
+ * be lifted into this binding.
+ */
+export interface LedgerCurrentScopeReadPort {
+  read(input: {
+    readonly task_id: Id<"task">;
+    readonly branch_id: Id<"br">;
+  }): Promise<Result<VersionBinding, ErrorEnvelope>>;
+}
+
 export interface LedgerRequirementReadQuery {
   readonly task_id: Id<"task">;
   readonly branch_id: Id<"br">;
@@ -336,6 +351,12 @@ export interface VerificationCommitInput {
   readonly verifier_ref: SourceRef;
   readonly event_id: Id<"ev">;
   readonly trigger_event_id: Id<"ev">;
+  /**
+   * Fact row version the caller read before deciding. New callers always
+   * supply it; a missing value keeps the legacy fact-id-only update for old
+   * custom ports that do not implement the CAS guard.
+   */
+  readonly expected_row_version?: number;
 }
 
 export interface LedgerVerificationCommitPort {
@@ -348,6 +369,8 @@ export interface LedgerPorts {
   readonly blobs: LedgerBlobWritePort;
   readonly events: LedgerEventLogPort;
   readonly identity: LedgerIdentityReadPort;
+  /** Optional authoritative scope; production Kernel supplies it. */
+  readonly current_scope?: LedgerCurrentScopeReadPort;
   readonly projection: LedgerProjectionReadPort;
   readonly verificationCommit: LedgerVerificationCommitPort;
   readonly reservations: LedgerReservationReadPort;

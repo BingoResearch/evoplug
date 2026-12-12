@@ -52,7 +52,13 @@ export interface GenerationSpecDeclaration {
   readonly legacy_default_backend?: boolean;
 }
 
-export const STEP_GENERATION_SPEC: GenerationSpecDeclaration = Object.freeze({
+const CREDENTIAL_ENV = Symbol.for("evoplug.cli_generation.credential_env_vars");
+
+/** Step Code's documented provider key (core authorization deny list). */
+const PROVIDER_CREDENTIAL_ENV = Object.freeze(["STEP_API_KEY"]);
+
+export const STEP_GENERATION_SPEC: GenerationSpecDeclaration = Object.freeze(
+  Object.defineProperty({
   schema_version: "rsi.cli_generation_spec/1" as const,
   backend_id: "step-code.cli_spawn",
   host_id: STEP_HOST_ID,
@@ -90,4 +96,8 @@ export const STEP_GENERATION_SPEC: GenerationSpecDeclaration = Object.freeze({
   verification: "entry_observed" as const,
   protocol_versions: Object.freeze(["step-print-json/1"]),
   network: "enabled" as const
-});
+  }, CREDENTIAL_ENV, {
+    value: PROVIDER_CREDENTIAL_ENV,
+    enumerable: false
+  })
+);

@@ -35,10 +35,10 @@ export const OPENHANDS_HOST_ID: HostId = "openhands-sdk";
 export const OPENHANDS_HOST_VERSION = "1.56.0";
 
 /** Declared host-version compatibility range (closed-loop design §8, G8). */
-export const OPENHANDS_SUPPORTED_RANGE = ">=1.56.0 <2.0.0";
+export const OPENHANDS_SUPPORTED_RANGE = ">=1.45.0 <2.0.0";
 
 /** Host versions this repository has actually exercised. */
-export const OPENHANDS_TESTED_VERSIONS: readonly string[] = Object.freeze(['1.56.0']);
+export const OPENHANDS_TESTED_VERSIONS: readonly string[] = Object.freeze(['1.45.0', '1.56.0']);
 
 
 /** Source baseline commit from the OpenHands install/observation table. */
@@ -116,7 +116,7 @@ export function computeImplementationHash(input: AdapterManifestInput): Hash {
  * sorted and relative to the adapter package root.
  */
 export const OPENHANDS_IMPLEMENTATION_FILES: readonly AdapterManifestFile[] = Object.freeze([
-  { path: "runtime/entry.ts", sha256: "sha256:b020ff551bd0d3a3797742340a0cb84ffe4e713a6d6745755874db404d50b41c" },
+  { path: "runtime/entry.ts", sha256: "sha256:25df88ea7aabd0fa046085040ee908a419208244f80d66c570c123dbfb36f9cd" },
   { path: "runtime/generation_local_conversation.py", sha256: "sha256:de768daa0d269ec9f7640c3befa1df6f64c4319a11f6e5a8fc88650e78cd81ab" },
   { path: "src/adapter.ts", sha256: "sha256:74d6e679d8ba22f22ff26c3beb0cd00bff75feb5460dc19aa493c21bf3648023" },
   { path: "src/capabilities.ts", sha256: "sha256:3ca93f41cdf5b2d919f1be3a5380a81b2a50cd48d57613da51cac96328393f3e" },
@@ -125,10 +125,10 @@ export const OPENHANDS_IMPLEMENTATION_FILES: readonly AdapterManifestFile[] = Ob
   { path: "src/descriptor.ts", sha256: "sha256:b4a6fd6b4f51e0225e032526f844f77017592836d86b40d0cf86d6098707d966" },
   { path: "src/events.ts", sha256: "sha256:e9b7175c23d047b5ea4a23ab25043060b7fbff342a5cafc8da126b185f109d8e" },
   { path: "src/facts.ts", sha256: "sha256:50d3a8d661b8d482581d6ff013a0401a5baa5423be195406ec3e74355421e611" },
-  { path: "src/generation-spec.ts", sha256: "sha256:28f150f8bda2b7ce6daf905454f49a3c945582d5e85cf285f5376e84e1e98eec" },
+  { path: "src/generation-spec.ts", sha256: "sha256:f8c12766e2315a657a15e70dd9f28204fe430052e7af94186602e8d033393fb9" },
   { path: "src/index.ts", sha256: "sha256:de69c183d0315fb7a5f9b9896c53ce9ac812133635faf62f5d7f5020f6db5e5f" },
   { path: "src/node-types.d.ts", sha256: "sha256:a9f160291e4b2cbac451924d14db9c25170ee564f4d71a3360dceadbcdcae6d7" },
-  { path: "src/normalize.ts", sha256: "sha256:7ad3c06a23eab69e3a08e87a9b72f95e9744e9da4b32c2614a5a0e4ec4ac1bcd" },
+  { path: "src/normalize.ts", sha256: "sha256:0b70be2ff2d29f8fef26dfde1e5e019f37b45f763b76e0627abe69647905482b" },
   { path: "src/payload.ts", sha256: "sha256:b9ef9fee86f4aff7724909bc1dde81a4fdc72efae1df02dbba505a57aaa5ca7b" },
   { path: "src/probe-spec.ts", sha256: "sha256:e3bfd3da94208c2636a6b432d513d0e44c81ec99b1ae2fcf474e1870150ac0f3" },
   { path: "src/registration.ts", sha256: "sha256:7f969eef2231d276535a775db69d3fb944e46461bdcc16ba7757947e552b49ba" }

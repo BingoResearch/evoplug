@@ -14,24 +14,67 @@
  * projects the members atomically.
  */
 
-import { canonicalHash, canonicalJsonText, newId, objectDocumentId, stateRowKey, type AppendStateRowsRequest, type AppendStateRowsResult, type ErrorEnvelope, type FrozenBlob, type Hash, type Id, type JsonValue, type LiveCommitDecision, type LiveCommitOutcome, type LiveCommitRequest, type LiveCommitStage, type LiveReadTx, type ObjectDocumentRow, type ObjectHeadRow, type OutboxEnqueueInput, type Result, type StageDocumentKey, type StateRowKeyMap, type StateRowSchema, type StateRowTypeMap, type StateRowWrite, type VersionBinding } from "@evoplug/core";
+import {
+  canonicalHash,
+  canonicalJsonText,
+  compareUtf8,
+  isHash,
+  isId,
+  makeErrorEnvelope,
+  newId,
+  objectDocumentId,
+  stateRowKey,
+  STATE_ROW_COLUMNS,
+  type AppendStateRowsRequest,
+  type AppendStateRowsResult,
+  type ErrorEnvelope,
+  type FrozenBlob,
+  type Hash,
+  type Id,
+  type JsonObject,
+  type JsonValue,
+  type LiveCommitDecision,
+  type LiveCommitOutcome,
+  type LiveCommitRequest,
+  type LiveCommitStage,
+  type LiveReadTx,
+  type NotPromise,
+  type ObjectDocumentRow,
+  type ObjectHeadRow,
+  type OutboxEnqueueInput,
+  type Result,
+  type StageDocumentKey,
+  type StateRowKeyMap,
+  type StateRowSchema,
+  type StateRowTypeMap,
+  type StateRowWrite,
+  type VersionBinding
+} from "@evoplug/core";
 import { err, ok, toJsonValue } from "@evoplug/core";
 
-import { fieldDetails, storageDetails, storageError } from "../errors.js";
+import { fieldDetails, internalDetails, storageDetails, storageError } from "../errors.js";
 import type { SqlRow } from "../types.js";
 import type { SqliteConnection } from "../sqlite/driver.js";
 import { isErrorEnvelope, mapSqliteFailure } from "../sqlite/tx.js";
 import type { Tx } from "../sqlite/tx.js";
 import { BlobStore } from "../blob/store.js";
-import { receiptRelativePath, type JournalWriter } from "../journal/writer.js";
+import {
+  receiptRelativePath,
+  type JournalAppendResult,
+  type JournalWriter
+} from "../journal/writer.js";
 import { recordFrameDurability } from "../journal/state.js";
 import { insertCommitRecord } from "../journal/commit-record.js";
+import { journalFramePayloadHash } from "../journal/locator.js";
 import {
   STATE_ROW_BATCH_SCHEMA_VERSION,
   stateRowBatchHash,
   stateRowBatchMemberHash,
+  validateJournalFramePayload,
+  type JournalFramePayload,
   type StateRowBatchMember
 } from "../journal/payload.js";
+import { validateStateRowSchema } from "../recovery/state-row-projection.js";
 import {
   checkBatchBinding,
   findRegistration,
@@ -41,6 +84,8 @@ import {
 } from "./registry.js";
 import { readRowBindingFields } from "./binding.js";
 import { advanceBranchForGoalSnapshot } from "./goal-branch.js";
+import { collectStateRowBlobHashes } from "./blob-refs.js";
+import { bindingAsJson, buildRowEvent, stateRowAfterHash } from "./event-builders.js";
 import { isRecord as sharedIsRecord } from "@evoplug/core";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -80,21 +125,6 @@ function isThenable(value: unknown): value is PromiseLike<unknown> {
   );
 }
 
-/** The binding as a canonical JSON value; `null` for a global batch. */
-function bindingAsJson(binding: VersionBinding | null): JsonValue {
-  if (binding === null) {
-    return null;
-  }
-  return {
-    task_id: binding.task_id,
-    branch_id: binding.branch_id,
-    input_epoch: binding.input_epoch,
-    goal_version: binding.goal_version,
-    config_version: binding.config_version,
-    watermark: binding.watermark
-  };
-}
-
 /** A plain record as a canonical JSON value. */
 function recordAsJson(record: Record<string, unknown>): JsonValue {
   return record as JsonValue;
@@ -118,11 +148,6 @@ function rowAsSqlRow(row: unknown): SqlRow | null {
 /** The canonical JSON text of one complete physical row. */
 export function rowJsonOf(row: SqlRow): string {
   return canonicalJsonText(toJsonValue(row));
-}
-
-/** `after_hash = sha256(JCS({row_schema,row_json}))` (DD-FND-059.1.2). */
-function stateRowAfterHash(rowSchema: string, rowJson: string): Hash {
-  return canonicalHash({ row_schema: rowSchema, row_json: rowJson });
 }
 
 /* ------------------------------------------------------------------ */
@@ -649,7 +674,7 @@ function objectKeyOf(rowSchema: string, row: SqlRow): string | null {
 /** One member of the frame, with the metadata the projection needs. */
 interface FrameMember {
   readonly member: StateRowBatchMember;
-  readonly kind: "row" | "document" | "head" | "outbox";
+  readonly kind: "row" | "document" | "head" | "outbox" | "internal";
   readonly row_schema: string;
   readonly operation: "insert" | "update" | "transition";
   readonly row_json: string;
@@ -664,48 +689,6 @@ interface FrameMember {
   readonly binding: VersionBinding | null;
   readonly document_id: Hash | null;
   readonly event_id: Id<"ev">;
-}
-
-/** The `state_row.recorded` event of one typed row. */
-function buildRowEvent(input: {
-  readonly row_schema: string;
-  readonly operation: "insert" | "update" | "transition";
-  readonly row_json: string;
-  readonly object_key: string;
-  readonly binding: VersionBinding | null;
-  readonly document_id: Hash | null;
-  readonly before_hash: Hash | null;
-  readonly after_hash: Hash;
-  readonly event_id: Id<"ev">;
-  readonly recorded_at: number;
-}): Record<string, JsonValue> {
-  const eventKey = canonicalHash({
-    event_type: "state_row.recorded",
-    entity_type: "state_row",
-    entity_id: input.object_key,
-    operation: input.operation,
-    before_hash: input.before_hash,
-    after_hash: input.after_hash,
-    binding: bindingAsJson(input.binding),
-    document_id: input.document_id
-  });
-  return {
-    schema_version: "rsi.ledger_event/1",
-    event_id: input.event_id,
-    event_key: eventKey,
-    event_type: "state_row.recorded",
-    entity_type: "state_row",
-    entity_id: input.object_key,
-    operation: input.operation,
-    binding: bindingAsJson(input.binding),
-    before_hash: input.before_hash,
-    after_hash: input.after_hash,
-    row_schema: input.row_schema,
-    row_json: input.row_json,
-    document_id: input.document_id,
-    payload_hash: input.after_hash,
-    recorded_at: input.recorded_at
-  };
 }
 
 /** The `object_document.recorded` event of one document. */
@@ -912,6 +895,8 @@ function assembleMembers(
       planned.row,
       requestBinding
     );
+    const rowBlobs = collectStateRowBlobHashes(planned.row_schema, planned.row);
+    if (!rowBlobs.ok) throw rowBlobs.error;
     const eventId = newId("ev", now);
     const event = buildRowEvent({
       row_schema: planned.row_schema,
@@ -926,7 +911,7 @@ function assembleMembers(
       recorded_at: now
     });
     members.push({
-      member: { event, event_hash: canonicalHash(recordAsJson(event)), blob_hashes: [] },
+      member: { event, event_hash: canonicalHash(recordAsJson(event)), blob_hashes: [...rowBlobs.value] },
       kind: "row",
       row_schema: planned.row_schema,
       operation: planned.operation,
@@ -1274,9 +1259,163 @@ function fenceWriter(options: StateRowWriterOptions): void {
   options.writer.markRecoveryRequired();
 }
 
+/** The projection of one already durable frame, inside the open transaction. */
+interface GatedFrameProjection {
+  readonly sortedMembers: readonly FrameMember[];
+  readonly batch_hash: Hash;
+  readonly staged_now: number;
+  project(tx: Tx, receipt: JournalAppendResult): void;
+  verifyBeforeCommit?(tx: Tx, receipt: JournalAppendResult): void;
+}
+
+/** Maps a pre-append throw to a typed envelope without claiming durability. */
+function preAppendFailure(error: unknown, operation: string): ErrorEnvelope {
+  if (isErrorEnvelope(error)) {
+    return error;
+  }
+  return {
+    ...mapSqliteFailure(error, "storage.state_row", operation),
+    side_effect: "none"
+  };
+}
+
 /**
- * Commits one plan: validate, write the staged blobs, assemble one frame,
- * fsync the journal and project every member in one transaction.
+ * Appends one frame and projects it under the writer gate that is already
+ * open. The caller owns `BEGIN IMMEDIATE` and `OPEN_GATES`; this function
+ * rolls back on any failure but never starts or closes the gate.
+ *
+ * The append attempt is the durability boundary. A throw before it is a
+ * typed `not_written`; a throw at or after it is conservatively
+ * `unknown_recovery_required` with a fence.
+ */
+function executeGatedFrame(
+  options: StateRowWriterOptions,
+  input: GatedFrameProjection
+): {
+  ok: true;
+  receipt: BatchReceipt;
+} | {
+  ok: false;
+  error: ErrorEnvelope;
+  commit_state: "not_written" | "unknown_recovery_required";
+} {
+  let appendAttempted = false;
+  let append: Result<JournalAppendResult, ErrorEnvelope> | null = null;
+  const payload: JournalFramePayload = {
+    schema_version: STATE_ROW_BATCH_SCHEMA_VERSION,
+    member_count: input.sortedMembers.length,
+    batch_hash: input.batch_hash,
+    members: input.sortedMembers.map((member) => member.member)
+  };
+  try {
+    resyncWriterFromState(options);
+    appendAttempted = true;
+    append = options.writer.append(payload);
+  } catch (error) {
+    rollback(options.connection);
+    if (!appendAttempted) {
+      return {
+        ok: false,
+        commit_state: "not_written",
+        error: preAppendFailure(error, "resync")
+      };
+    }
+    fenceWriter(options);
+    return {
+      ok: false,
+      commit_state: "unknown_recovery_required",
+      error: isErrorEnvelope(error)
+        ? error
+        : mapSqliteFailure(error, "storage.state_row", "append")
+    };
+  }
+  if (append === null) {
+    rollback(options.connection);
+    return {
+      ok: false,
+      commit_state: "not_written",
+      error: schemaError("append", "missing_result")
+    };
+  }
+  if (!append.ok) {
+    rollback(options.connection);
+    return {
+      ok: false,
+      error: append.error,
+      commit_state: options.writer.needsRecovery ? "unknown_recovery_required" : "not_written"
+    };
+  }
+  const receipt = append.value;
+  try {
+    const relativePath = receiptRelativePath(options.relative_path, receipt.file_path);
+    if (relativePath === null) {
+      fenceWriter(options);
+      rollback(options.connection);
+      return {
+        ok: false,
+        commit_state: "unknown_recovery_required",
+        error: storageError({
+          code: "E_STORAGE_CORRUPT",
+          stage: "storage.state_row",
+          details: storageDetails("receipt.file_path", "not_a_journal_segment"),
+          side_effect: "unknown"
+        })
+      };
+    }
+    options.connection.exec("PRAGMA defer_foreign_keys = ON");
+    recordFrameDurability(options.connection, {
+      journal_id: receipt.journal_id,
+      relative_path: relativePath,
+      first_commit_seq: receipt.first_commit_seq,
+      member_count: receipt.member_count,
+      trusted_prefix_end: receipt.file_offset + receipt.frame_bytes,
+      updated_at: input.staged_now,
+      frame_offset: receipt.file_offset,
+      frame_bytes: receipt.frame_bytes,
+      frame_payload_hash: journalFramePayloadHash(payload)
+    });
+    input.sortedMembers.forEach((member, ordinal) => {
+      insertCommitRecord(options.connection, {
+        journal_id: receipt.journal_id,
+        commit_seq: receipt.first_commit_seq + ordinal,
+        event_id: member.event_id,
+        payload_hash: member.after_hash,
+        blob_hashes_json: canonicalJsonText([...member.member.blob_hashes]),
+        batch_hash: input.batch_hash,
+        batch_first_commit_seq: receipt.first_commit_seq,
+        batch_ordinal: ordinal,
+        committed_at: input.staged_now,
+        indexed_at: null
+      });
+    });
+    input.project(options.connection as unknown as Tx, receipt);
+    input.verifyBeforeCommit?.(options.connection as unknown as Tx, receipt);
+    options.connection.exec("COMMIT");
+  } catch (error) {
+    rollback(options.connection);
+    fenceWriter(options);
+    return {
+      ok: false,
+      commit_state: "unknown_recovery_required",
+      error: isErrorEnvelope(error)
+        ? error
+        : mapSqliteFailure(error, "storage.state_row", "project_frame")
+    };
+  }
+  return {
+    ok: true,
+    receipt: {
+      batch_hash: input.batch_hash,
+      first_commit_seq: receipt.first_commit_seq,
+      last_commit_seq: receipt.last_commit_seq,
+      event_ids: input.sortedMembers.map((member) => member.event_id)
+    }
+  };
+}
+
+/**
+ * Validates and prepares one plan under the already-open writer gate, then
+ * appends and projects the single frame. The caller owns BEGIN/OPEN_GATES.
  */
 function commitPlan(
   options: StateRowWriterOptions,
@@ -1332,107 +1471,23 @@ function commitPlan(
   const batchHash = stateRowBatchHash(
     sortedMembers.map((member) => stateRowBatchMemberHash(member.member))
   );
-  resyncWriterFromState(options);
-  const append = options.writer.append({
-    schema_version: STATE_ROW_BATCH_SCHEMA_VERSION,
-    member_count: sortedMembers.length,
+  return executeGatedFrame(options, {
+    sortedMembers,
     batch_hash: batchHash,
-    members: sortedMembers.map((member) => member.member)
+    staged_now: now,
+    project(tx, receipt) {
+      sortedMembers.forEach((member, ordinal) => {
+        const commitSeq = receipt.first_commit_seq + ordinal;
+        insertLedgerEvent(tx, {
+          member,
+          commit_seq: commitSeq,
+          journal_id: receipt.journal_id,
+          recorded_at: now
+        });
+        projectMember(tx, member);
+      });
+    }
   });
-  if (!append.ok) {
-    return {
-      ok: false,
-      error: append.error,
-      commit_state: options.writer.needsRecovery ? "unknown_recovery_required" : "not_written"
-    };
-  }
-  const receipt = append.value;
-  const relativePath = receiptRelativePath(options.relative_path, receipt.file_path);
-  if (relativePath === null) {
-    fenceWriter(options);
-    return {
-      ok: false,
-      error: storageError({
-        code: "E_STORAGE_CORRUPT",
-        stage: "storage.state_row",
-        details: storageDetails("receipt.file_path", "not_a_journal_segment"),
-        side_effect: "unknown"
-      }),
-      commit_state: "unknown_recovery_required"
-    };
-  }
-  try {
-    options.connection.exec("BEGIN IMMEDIATE");
-  } catch (error) {
-    fenceWriter(options);
-    return {
-      ok: false,
-      error: mapSqliteFailure(error, "storage.state_row", "begin_immediate"),
-      commit_state: "unknown_recovery_required"
-    };
-  }
-  try {
-    // A frame is one logical commit whose projection order is fixed by
-    // `sortMembers`, not by FK dependency order. Defer immediate FK checks to
-    // COMMIT so a member may reference a parent that sorts after it, exactly
-    // like the DDL's declared deferred FKs. Anything still missing at COMMIT
-    // aborts the whole frame with the same constraint error.
-    options.connection.exec("PRAGMA defer_foreign_keys = ON");
-    recordFrameDurability(options.connection, {
-      journal_id: receipt.journal_id,
-      relative_path: relativePath,
-      first_commit_seq: receipt.first_commit_seq,
-      member_count: receipt.member_count,
-      trusted_prefix_end: receipt.file_offset + receipt.frame_bytes,
-      updated_at: now
-    });
-    sortedMembers.forEach((member, ordinal) => {
-      const commitSeq = receipt.first_commit_seq + ordinal;
-      insertCommitRecord(options.connection, {
-        journal_id: receipt.journal_id,
-        commit_seq: commitSeq,
-        event_id: member.event_id,
-        payload_hash: member.after_hash,
-        blob_hashes_json: canonicalJsonText([]),
-        batch_hash: batchHash,
-        batch_first_commit_seq: receipt.first_commit_seq,
-        batch_ordinal: ordinal,
-        committed_at: now,
-        indexed_at: null
-      });
-      insertLedgerEvent(options.connection, {
-        member,
-        commit_seq: commitSeq,
-        journal_id: receipt.journal_id,
-        recorded_at: now
-      });
-      projectMember(options.connection, member);
-    });
-    options.connection.exec("COMMIT");
-  } catch (error) {
-    try {
-      options.connection.exec("ROLLBACK");
-    } catch {
-      // The connection is already unusable; the frame stays durable.
-    }
-    fenceWriter(options);
-    return {
-      ok: false,
-      error: isErrorEnvelope(error)
-        ? error
-        : mapSqliteFailure(error, "storage.state_row", "project_frame"),
-      commit_state: "unknown_recovery_required"
-    };
-  }
-  return {
-    ok: true,
-    receipt: {
-      batch_hash: batchHash,
-      first_commit_seq: receipt.first_commit_seq,
-      last_commit_seq: receipt.last_commit_seq,
-      event_ids: sortedMembers.map((member) => member.event_id)
-    }
-  };
 }
 
 /** Sorts the frame members into the canonical batch order. */
@@ -1561,6 +1616,9 @@ export function createFndStateRowWriter(options: StateRowWriterOptions): {
   const now = options.now ?? ((): number => Date.now());
   return {
     async appendStateRows(input: AppendStateRowsRequest): Promise<LiveCommitOutcome<null>> {
+      if (OPEN_GATES.has(options.connection)) {
+        return failure("not_written", schemaError("stage", "nested_live_commit_forbidden"));
+      }
       const plan = emptyPlan();
       for (const write of input.rows) {
         const row = rowAsSqlRow(write.row);
@@ -1584,14 +1642,41 @@ export function createFndStateRowWriter(options: StateRowWriterOptions): {
       for (const head of input.heads) {
         plan.heads.push({ row: head });
       }
-      const committed = commitPlan(options, plan, input.binding, now());
+      try {
+        options.connection.exec("BEGIN IMMEDIATE");
+      } catch (error) {
+        return failure(
+          "not_written",
+          mapSqliteFailure(error, "storage.state_row", "begin_immediate")
+        );
+      }
+      OPEN_GATES.add(options.connection);
+      let committed: ReturnType<typeof commitPlan>;
+      try {
+        committed = commitPlan(options, plan, input.binding, now());
+      } catch (error) {
+        rollback(options.connection);
+        fenceWriter(options);
+        OPEN_GATES.delete(options.connection);
+        return failure(
+          "unknown_recovery_required",
+          isErrorEnvelope(error)
+            ? error
+            : mapSqliteFailure(error, "storage.state_row", "commit_plan")
+        );
+      }
       if (!committed.ok) {
+        if (committed.commit_state === "not_written") {
+          rollback(options.connection);
+        }
+        OPEN_GATES.delete(options.connection);
         return {
           ok: false,
           commit_state: committed.commit_state,
           error: committed.error
         };
       }
+      OPEN_GATES.delete(options.connection);
       return {
         ok: true,
         commit_state: "committed",
@@ -1698,154 +1783,744 @@ export function createFndLiveCommitPort(options: StateRowWriterOptions): {
         return failure("not_written", schemaError("members", "empty_batch"));
       }
       const stagedNow = now();
-      const validation = validatePlan(plan, input.binding);
-      if (!validation.ok) {
-        rollback(options.connection);
-        OPEN_GATES.delete(options.connection);
-        return failure("not_written", validation.error);
-      }
-      const preflight = preflightProjection(options.connection, plan);
-      if (!preflight.ok) {
-        rollback(options.connection);
-        OPEN_GATES.delete(options.connection);
-        return failure("not_written", preflight.error);
-      }
-      // The staged blobs are written inside the transaction, before the frame.
-      for (const blob of plan.blobs) {
-        const stored = options.blob_store.putSync(blob.bytes);
-        if (!stored.ok) {
-          rollback(options.connection);
-          OPEN_GATES.delete(options.connection);
-          return failure("not_written", stored.error);
-        }
-        if (stored.value.hash !== blob.hash) {
-          rollback(options.connection);
-          OPEN_GATES.delete(options.connection);
-          return failure(
-            "not_written",
-            storageError({
-              code: "E_SOURCE_HASH",
-              stage: "storage.state_row",
-              details: {
-                kind: "source_conflict",
-                source_ref: `blob://${blob.hash}#bytes=0-${blob.bytes.byteLength}`,
-                expected: blob.hash,
-                actual: stored.value.hash
-              }
-            })
-          );
-        }
-      }
-      let members: FrameMember[];
+      let committed: ReturnType<typeof commitPlan>;
       try {
-        members = assembleMembers(plan, input.binding, stagedNow);
+        committed = commitPlan(options, plan, input.binding, stagedNow);
       } catch (error) {
         rollback(options.connection);
-        OPEN_GATES.delete(options.connection);
-        return failure(
-          "not_written",
-          isErrorEnvelope(error)
-            ? error
-            : mapSqliteFailure(error, "storage.state_row", "assemble_members")
-        );
-      }
-      const sortedMembers = sortMembers(members);
-      const batchHash = stateRowBatchHash(
-        sortedMembers.map((member) => stateRowBatchMemberHash(member.member))
-      );
-      resyncWriterFromState(options);
-      const append = options.writer.append({
-        schema_version: STATE_ROW_BATCH_SCHEMA_VERSION,
-        member_count: sortedMembers.length,
-        batch_hash: batchHash,
-        members: sortedMembers.map((member) => member.member)
-      });
-      if (!append.ok) {
-        rollback(options.connection);
-        OPEN_GATES.delete(options.connection);
-        return failure(
-          options.writer.needsRecovery ? "unknown_recovery_required" : "not_written",
-          append.error
-        );
-      }
-      const receipt = append.value;
-      const relativePath = receiptRelativePath(options.relative_path, receipt.file_path);
-      if (relativePath === null) {
-        fenceWriter(options);
-        rollback(options.connection);
-        OPEN_GATES.delete(options.connection);
-        return failure(
-          "unknown_recovery_required",
-          storageError({
-            code: "E_STORAGE_CORRUPT",
-            stage: "storage.state_row",
-            details: storageDetails("receipt.file_path", "not_a_journal_segment"),
-            side_effect: "unknown"
-          })
-        );
-      }
-      try {
-        // See `commitPlan`: projection order follows the canonical member
-        // order, so immediate FKs are checked at COMMIT.
-        options.connection.exec("PRAGMA defer_foreign_keys = ON");
-        recordFrameDurability(options.connection, {
-          journal_id: receipt.journal_id,
-          relative_path: relativePath,
-          first_commit_seq: receipt.first_commit_seq,
-          member_count: receipt.member_count,
-          trusted_prefix_end: receipt.file_offset + receipt.frame_bytes,
-          updated_at: stagedNow
-        });
-        sortedMembers.forEach((member, ordinal) => {
-          const commitSeq = receipt.first_commit_seq + ordinal;
-          insertCommitRecord(options.connection, {
-            journal_id: receipt.journal_id,
-            commit_seq: commitSeq,
-            event_id: member.event_id,
-            payload_hash: member.after_hash,
-            blob_hashes_json: canonicalJsonText([]),
-            batch_hash: batchHash,
-            batch_first_commit_seq: receipt.first_commit_seq,
-            batch_ordinal: ordinal,
-            committed_at: stagedNow,
-            indexed_at: null
-          });
-          insertLedgerEvent(options.connection, {
-            member,
-            commit_seq: commitSeq,
-            journal_id: receipt.journal_id,
-            recorded_at: stagedNow
-          });
-          projectMember(options.connection, member);
-        });
-        options.connection.exec("COMMIT");
-      } catch (error) {
-        try {
-          options.connection.exec("ROLLBACK");
-        } catch {
-          // The frame stays durable; recovery replays it.
-        }
         fenceWriter(options);
         OPEN_GATES.delete(options.connection);
         return failure(
           "unknown_recovery_required",
           isErrorEnvelope(error)
             ? error
-            : mapSqliteFailure(error, "storage.state_row", "project_frame")
+            : mapSqliteFailure(error, "storage.state_row", "commit_plan")
         );
+      }
+      if (!committed.ok) {
+        if (committed.commit_state === "not_written") {
+          rollback(options.connection);
+        }
+        OPEN_GATES.delete(options.connection);
+        return failure(committed.commit_state, committed.error);
       }
       OPEN_GATES.delete(options.connection);
       return {
         ok: true,
         commit_state: "committed",
-        receipt: {
-          batch_hash: batchHash,
-          first_commit_seq: receipt.first_commit_seq,
-          last_commit_seq: receipt.last_commit_seq,
-          event_ids: sortedMembers.map((member) => member.event_id)
-        },
+        receipt: committed.receipt,
         value: decision.value
       };
+    }
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* Fact-verification commit                                            */
+/* ------------------------------------------------------------------ */
+
+const STATE_FACT_SCHEMA = "rsi.state_fact_row/1" as const;
+const FACT_VERIFICATION_SCHEMA = "rsi.fact_verification_row/1" as const;
+const FACT_VERIFICATION_EVENT_SCHEMA = "rsi.fact_verification_event/1" as const;
+
+/** The typed plan one fact-verification stage returns inside the writer gate. */
+export interface FndVerificationPlan {
+  /** Frozen `rsi.fact_verification_event/1`; identity and payload hash are fixed. */
+  readonly internal_event: JsonObject;
+  /** Complete physical `state_fact` after-image carrying the creation binding F. */
+  readonly state_fact_after: JsonObject;
+  /** Complete physical `fact_verification` row carrying the verification binding V. */
+  readonly fact_verification_row: JsonObject;
+  /**
+   * Projects only the internal event's `event_log` row in the open Tx.
+   * It must not write `state_fact`, `fact_verification`, `ledger_event_log`
+   * or `commit_record`; Storage owns those projections.
+   */
+  project(tx: Tx, receipt: JournalAppendResult): NotPromise<void>;
+}
+
+export interface FndVerificationCommitRequest {
+  readonly binding: VersionBinding;
+  stage(tx: LiveReadTx): NotPromise<Result<FndVerificationPlan, ErrorEnvelope>>;
+}
+
+export type FndVerificationCommitOutcome =
+  | {
+      readonly ok: true;
+      readonly commit_state: "committed";
+      readonly receipt: AppendStateRowsResult;
+      readonly value: null;
+    }
+  | {
+      readonly ok: false;
+      readonly commit_state: "not_written";
+      readonly error: ErrorEnvelope;
+    }
+  | {
+      readonly ok: false;
+      readonly commit_state: "unknown_recovery_required";
+      readonly error: ErrorEnvelope;
+    };
+
+export interface FndFactVerificationCommitPort {
+  commitGated(input: FndVerificationCommitRequest): Promise<FndVerificationCommitOutcome>;
+}
+
+interface PreparedFactVerificationFrame {
+  readonly factId: string;
+  readonly verifierRef: string;
+  readonly beforeVersion: number;
+  readonly factAfter: SqlRow;
+  readonly verificationRow: SqlRow;
+  readonly sortedMembers: readonly FrameMember[];
+  readonly batchHash: Hash;
+}
+
+function staleVersionError(expected: number, actual: number): ErrorEnvelope {
+  return makeErrorEnvelope({
+    code: "E_STALE_VERSION",
+    category: "conflict",
+    message_key: "error.version.stale",
+    details: { kind: "version", expected: String(expected), actual: String(actual) },
+    stage: "storage.state_row"
+  });
+}
+
+function idempotencyConflictError(path: string, rule: string): ErrorEnvelope {
+  return storageError({
+    code: "E_IDEMPOTENCY_CONFLICT",
+    stage: "storage.state_row",
+    details: fieldDetails(path, rule),
+    message_key: "error.storage.state_row_idempotency_conflict"
+  });
+}
+
+function divergenceError(detail: string): ErrorEnvelope {
+  return storageError({
+    code: "E_REBUILD_DIVERGENCE",
+    stage: "storage.state_row",
+    details: internalDetails(`storage.state_row.${detail}`),
+    message_key: "error.storage.rebuild_divergence"
+  });
+}
+
+function sameJsonScalar(left: unknown, right: unknown): boolean {
+  if (left === right) {
+    return true;
+  }
+  try {
+    return canonicalJsonText(toJsonValue(left)) === canonicalJsonText(toJsonValue(right));
+  } catch {
+    return false;
+  }
+}
+
+/** The complete physical row guard; the frozen row must match the table. */
+function validatePhysicalRow(
+  rowSchema: string,
+  row: SqlRow
+): { ok: true } | { ok: false; error: ErrorEnvelope } {
+  try {
+    return validateStateRowSchema(rowSchema, toJsonValue(row) as Record<string, JsonValue>);
+  } catch {
+    return { ok: false, error: schemaError(`rows.${rowSchema}`, "row_json_invalid") };
+  }
+}
+
+/** Maps a journal-payload rejection to the Storage error vocabulary. */
+function framePayloadError(error: { readonly reason: string; readonly detail: string }): ErrorEnvelope {
+  switch (error.reason) {
+    case "binding_scope":
+      return bindingError(error.reason);
+    case "fact_verification_shape":
+      return schemaError("payload", error.reason);
+    case "row_json_invalid":
+      return schemaError("payload.row_json", error.reason);
+    default:
+      return storageError({
+        code: "E_LEDGER_EVENT_INVALID",
+        stage: "storage.state_row",
+        details: fieldDetails("payload", error.reason),
+        message_key: "error.ledger_event_invalid"
+      });
+  }
+}
+
+/** Finds an existing event identity in the actual physical tables. */
+function findEventConflict(tx: Tx, eventId: string, eventKey: string): ErrorEnvelope | null {
+  for (const table of ["event_log", "ledger_event_log"] as const) {
+    const byId = tx
+      .prepare<{ present: number }>(
+        `SELECT 1 AS present FROM ${table} WHERE event_id = :event_id`
+      )
+      .get({ event_id: eventId });
+    if (byId !== undefined) {
+      return idempotencyConflictError(`${table}.event_id`, "duplicate_event_id");
+    }
+    const byKey = tx
+      .prepare<{ present: number }>(
+        `SELECT 1 AS present FROM ${table} WHERE event_key = :event_key`
+      )
+      .get({ event_key: eventKey });
+    if (byKey !== undefined) {
+      return idempotencyConflictError(`${table}.event_key`, "duplicate_event_key");
+    }
+  }
+  // `commit_record` has no `event_key` column; only its unique event_id applies.
+  const committed = tx
+    .prepare<{ present: number }>(
+      "SELECT 1 AS present FROM commit_record WHERE event_id = :event_id"
+    )
+    .get({ event_id: eventId });
+  if (committed !== undefined) {
+    return idempotencyConflictError("commit_record.event_id", "duplicate_event_id");
+  }
+  return null;
+}
+
+function prepareFactVerificationFrame(
+  tx: Tx,
+  binding: VersionBinding,
+  plan: FndVerificationPlan,
+  stagedNow: number
+): { ok: true; value: PreparedFactVerificationFrame } | { ok: false; error: ErrorEnvelope } {
+  const internal = rowAsSqlRow(plan.internal_event);
+  if (internal === null) {
+    return { ok: false, error: schemaError("plan.internal_event", "row_is_not_an_object") };
+  }
+  if (
+    internal["schema_version"] !== FACT_VERIFICATION_EVENT_SCHEMA ||
+    internal["event_type"] !== "fact_verification.recorded"
+  ) {
+    return { ok: false, error: schemaError("plan.internal_event", "fact_verification_event") };
+  }
+  const internalEventId = internal["event_id"];
+  const internalEventKey = internal["event_key"];
+  const internalPayloadHash = internal["payload_hash"];
+  if (
+    typeof internalEventId !== "string" ||
+    !isId(internalEventId, "ev") ||
+    typeof internalEventKey !== "string" ||
+    !isHash(internalEventKey) ||
+    typeof internalPayloadHash !== "string" ||
+    !isHash(internalPayloadHash)
+  ) {
+    return { ok: false, error: schemaError("plan.internal_event", "identity") };
+  }
+  if (
+    canonicalJsonText(toJsonValue(internal["binding"])) !==
+    canonicalJsonText(bindingAsJson(binding))
+  ) {
+    return { ok: false, error: bindingError("internal_event.binding") };
+  }
+
+  const factAfter = rowAsSqlRow(plan.state_fact_after);
+  if (factAfter === null) {
+    return { ok: false, error: schemaError("plan.state_fact_after", "row_is_not_an_object") };
+  }
+  const verificationRow = rowAsSqlRow(plan.fact_verification_row);
+  if (verificationRow === null) {
+    return {
+      ok: false,
+      error: schemaError("plan.fact_verification_row", "row_is_not_an_object")
+    };
+  }
+  const factGuard = validatePhysicalRow(STATE_FACT_SCHEMA, factAfter);
+  if (!factGuard.ok) {
+    return factGuard;
+  }
+  const verificationGuard = validatePhysicalRow(FACT_VERIFICATION_SCHEMA, verificationRow);
+  if (!verificationGuard.ok) {
+    return verificationGuard;
+  }
+
+  const factId = factAfter["fact_id"];
+  const verifierRef = verificationRow["verifier_ref"];
+  const afterVersion = factAfter["row_version"];
+  if (typeof factId !== "string" || typeof verifierRef !== "string") {
+    return { ok: false, error: schemaError("fact_verification_row.identity", "primary_key") };
+  }
+  if (
+    verificationRow["fact_id"] !== factId ||
+    verificationRow["event_id"] !== internalEventId
+  ) {
+    return { ok: false, error: bindingError("fact_verification_row.event_id") };
+  }
+  if (
+    typeof afterVersion !== "number" ||
+    !Number.isSafeInteger(afterVersion) ||
+    afterVersion < 2
+  ) {
+    return { ok: false, error: bindingError("state_fact_after.row_version") };
+  }
+
+  const before = tx
+    .prepare<SqlRow>("SELECT * FROM state_fact WHERE fact_id = :fact_id")
+    .get({ fact_id: factId });
+  if (before === undefined) {
+    return { ok: false, error: staleVersionError(afterVersion - 1, -1) };
+  }
+  const beforeRow = rowAsSqlRow(before);
+  if (beforeRow === null) {
+    return { ok: false, error: bindingError("state_fact_before.row") };
+  }
+  const beforeVersion = beforeRow["row_version"];
+  if (
+    typeof beforeVersion !== "number" ||
+    !Number.isSafeInteger(beforeVersion) ||
+    beforeVersion < 1
+  ) {
+    return { ok: false, error: bindingError("state_fact_before.row_version") };
+  }
+  if (afterVersion !== beforeVersion + 1) {
+    return { ok: false, error: staleVersionError(beforeVersion + 1, afterVersion) };
+  }
+
+  const beforeF = readRowBindingFields(beforeRow);
+  const afterF = readRowBindingFields(factAfter);
+  if (beforeF === null || afterF === null || !equalBindings(beforeF, afterF)) {
+    return { ok: false, error: bindingError("state_fact.creation_binding") };
+  }
+  const mutableColumns = new Set(["truth_state", "verifier_ref", "row_version"]);
+  for (const column of STATE_ROW_COLUMNS[STATE_FACT_SCHEMA] ?? []) {
+    if (mutableColumns.has(column.name)) {
+      continue;
+    }
+    if (!sameJsonScalar(beforeRow[column.name], factAfter[column.name])) {
+      return { ok: false, error: bindingError(`state_fact.${column.name}`) };
+    }
+  }
+  if (
+    verificationRow["input_epoch"] !== binding.input_epoch ||
+    verificationRow["goal_version"] !== binding.goal_version ||
+    verificationRow["config_version"] !== binding.config_version ||
+    verificationRow["watermark"] !== binding.watermark
+  ) {
+    return { ok: false, error: bindingError("fact_verification_row.binding") };
+  }
+
+  const factBlobs = collectStateRowBlobHashes(STATE_FACT_SCHEMA, factAfter);
+  if (!factBlobs.ok) {
+    return factBlobs;
+  }
+  const verificationBlobs = collectStateRowBlobHashes(
+    FACT_VERIFICATION_SCHEMA,
+    verificationRow
+  );
+  if (!verificationBlobs.ok) {
+    return verificationBlobs;
+  }
+  const eventBlobs = [...new Set([...factBlobs.value, ...verificationBlobs.value])].sort(
+    compareUtf8
+  );
+
+  let beforeJson: string;
+  let factJson: string;
+  let verificationJson: string;
+  try {
+    beforeJson = canonicalJsonText(toJsonValue(beforeRow));
+    factJson = canonicalJsonText(toJsonValue(factAfter));
+    verificationJson = canonicalJsonText(toJsonValue(verificationRow));
+  } catch {
+    return { ok: false, error: schemaError("plan", "json_value") };
+  }
+
+  const beforeHash = stateRowAfterHash(STATE_FACT_SCHEMA, beforeJson);
+  const factAfterHash = stateRowAfterHash(STATE_FACT_SCHEMA, factJson);
+  const verificationAfterHash = stateRowAfterHash(
+    FACT_VERIFICATION_SCHEMA,
+    verificationJson
+  );
+  const factEntity = objectKeyOf(STATE_FACT_SCHEMA, factAfter);
+  if (factEntity === null) {
+    return {
+      ok: false,
+      error: schemaError("state_fact_after.primary_key", "primary_key_incomplete")
+    };
+  }
+  const verificationEntity = objectKeyOf(FACT_VERIFICATION_SCHEMA, verificationRow);
+  if (verificationEntity === null) {
+    return {
+      ok: false,
+      error: schemaError("fact_verification_row.primary_key", "primary_key_incomplete")
+    };
+  }
+
+  const factEventId = newId("ev", stagedNow);
+  const factEvent = buildRowEvent({
+    row_schema: STATE_FACT_SCHEMA,
+    operation: "update",
+    row_json: factJson,
+    object_key: factEntity,
+    binding: afterF,
+    document_id: null,
+    before_hash: beforeHash,
+    after_hash: factAfterHash,
+    event_id: factEventId,
+    recorded_at: stagedNow
+  });
+  const verificationEventId = newId("ev", stagedNow);
+  const verificationEvent = buildRowEvent({
+    row_schema: FACT_VERIFICATION_SCHEMA,
+    operation: "insert",
+    row_json: verificationJson,
+    object_key: verificationEntity,
+    binding,
+    document_id: null,
+    before_hash: null,
+    after_hash: verificationAfterHash,
+    event_id: verificationEventId,
+    recorded_at: stagedNow
+  });
+
+  const internalMember: FrameMember = {
+    member: {
+      event: recordAsJson(internal),
+      event_hash: canonicalHash(recordAsJson(internal)),
+      blob_hashes: eventBlobs
+    },
+    kind: "internal",
+    row_schema: FACT_VERIFICATION_EVENT_SCHEMA,
+    operation: "insert",
+    row_json: "",
+    after_hash: internalPayloadHash,
+    before_hash: null,
+    entity_id: "",
+    object_key: null,
+    effect_key: null,
+    table: null,
+    row: null,
+    binding,
+    document_id: null,
+    event_id: internalEventId
+  };
+  const factMember: FrameMember = {
+    member: {
+      event: factEvent,
+      event_hash: canonicalHash(recordAsJson(factEvent)),
+      blob_hashes: [...factBlobs.value]
+    },
+    kind: "row",
+    row_schema: STATE_FACT_SCHEMA,
+    operation: "update",
+    row_json: factJson,
+    after_hash: factAfterHash,
+    before_hash: beforeHash,
+    entity_id: factEntity,
+    object_key: factEntity,
+    effect_key: null,
+    table: "state_fact",
+    row: factAfter,
+    binding: afterF,
+    document_id: null,
+    event_id: factEventId
+  };
+  const verificationMember: FrameMember = {
+    member: {
+      event: verificationEvent,
+      event_hash: canonicalHash(recordAsJson(verificationEvent)),
+      blob_hashes: [...verificationBlobs.value]
+    },
+    kind: "row",
+    row_schema: FACT_VERIFICATION_SCHEMA,
+    operation: "insert",
+    row_json: verificationJson,
+    after_hash: verificationAfterHash,
+    before_hash: null,
+    entity_id: verificationEntity,
+    object_key: verificationEntity,
+    effect_key: null,
+    table: "fact_verification",
+    row: verificationRow,
+    binding,
+    document_id: null,
+    event_id: verificationEventId
+  };
+  const sortedMembers = [internalMember, factMember, verificationMember];
+  const batchHash = stateRowBatchHash(
+    sortedMembers.map((member) => stateRowBatchMemberHash(member.member))
+  );
+  const frameCheck = validateJournalFramePayload({
+    schema_version: STATE_ROW_BATCH_SCHEMA_VERSION,
+    member_count: sortedMembers.length,
+    batch_hash: batchHash,
+    members: sortedMembers.map((member) => member.member)
+  });
+  if (!frameCheck.ok) {
+    return { ok: false, error: framePayloadError(frameCheck.error) };
+  }
+
+  const eventIds = new Set<string>();
+  const eventKeys = new Set<string>();
+  for (const member of sortedMembers) {
+    const event = member.member.event as Record<string, unknown>;
+    const eventId = String(event["event_id"]);
+    const eventKey = String(event["event_key"]);
+    if (eventIds.has(eventId)) {
+      return { ok: false, error: idempotencyConflictError("frame.event_id", "duplicate_event_id") };
+    }
+    if (eventKeys.has(eventKey)) {
+      return {
+        ok: false,
+        error: idempotencyConflictError("frame.event_key", "duplicate_event_key")
+      };
+    }
+    eventIds.add(eventId);
+    eventKeys.add(eventKey);
+    const conflict = findEventConflict(tx, eventId, eventKey);
+    if (conflict !== null) {
+      return { ok: false, error: conflict };
+    }
+  }
+
+  const existingVerification = tx
+    .prepare<{ present: number }>(
+      "SELECT 1 AS present FROM fact_verification WHERE fact_id = :fact_id AND verifier_ref = :verifier_ref"
+    )
+    .get({ fact_id: factId, verifier_ref: verifierRef });
+  if (existingVerification !== undefined) {
+    return {
+      ok: false,
+      error: idempotencyConflictError(
+        "fact_verification.primary_key",
+        "duplicate_verification"
+      )
+    };
+  }
+  const existingVerificationEvent = tx
+    .prepare<{ present: number }>(
+      "SELECT 1 AS present FROM fact_verification WHERE event_id = :event_id"
+    )
+    .get({ event_id: internalEventId });
+  if (existingVerificationEvent !== undefined) {
+    return {
+      ok: false,
+      error: idempotencyConflictError("fact_verification.event_id", "duplicate_event_id")
+    };
+  }
+
+  return {
+    ok: true,
+    value: {
+      factId,
+      verifierRef,
+      beforeVersion,
+      factAfter,
+      verificationRow,
+      sortedMembers,
+      batchHash
+    }
+  };
+}
+
+function projectFactVerificationFrame(
+  tx: Tx,
+  receipt: JournalAppendResult,
+  plan: FndVerificationPlan,
+  prepared: PreparedFactVerificationFrame,
+  stagedNow: number
+): void {
+  const projected = plan.project(tx, receipt);
+  if (isThenable(projected)) {
+    throw schemaError("plan.project", "callback_must_be_synchronous");
+  }
+  const factMember = prepared.sortedMembers[1];
+  const verificationMember = prepared.sortedMembers[2];
+  if (factMember === undefined || verificationMember === undefined) {
+    throw schemaError("plan.members", "fact_verification_frame");
+  }
+  insertLedgerEvent(tx, {
+    member: factMember,
+    commit_seq: receipt.first_commit_seq + 1,
+    journal_id: receipt.journal_id,
+    recorded_at: stagedNow
+  });
+  insertLedgerEvent(tx, {
+    member: verificationMember,
+    commit_seq: receipt.first_commit_seq + 2,
+    journal_id: receipt.journal_id,
+    recorded_at: stagedNow
+  });
+
+  const truthState = prepared.factAfter["truth_state"];
+  const verifierRef = prepared.factAfter["verifier_ref"];
+  const rowVersion = prepared.factAfter["row_version"];
+  if (
+    typeof truthState !== "string" ||
+    (verifierRef !== null && typeof verifierRef !== "string") ||
+    typeof rowVersion !== "number" ||
+    !Number.isSafeInteger(rowVersion)
+  ) {
+    throw schemaError("state_fact_after.projection", "mutable_columns");
+  }
+  const updated = tx
+    .prepare(
+      `UPDATE state_fact
+          SET truth_state = :truth_state,
+              verifier_ref = :verifier_ref,
+              row_version = :row_version
+        WHERE fact_id = :fact_id AND row_version = :before_version`
+    )
+    .run({
+      truth_state: truthState,
+      verifier_ref: verifierRef,
+      row_version: rowVersion,
+      fact_id: prepared.factId,
+      before_version: prepared.beforeVersion
+    });
+  if (Number(updated.changes) !== 1) {
+    throw staleVersionError(prepared.beforeVersion + 1, prepared.beforeVersion);
+  }
+  insertTypedRow(tx, "fact_verification", prepared.verificationRow);
+}
+
+function verifyFactVerificationProjection(
+  tx: Tx,
+  prepared: PreparedFactVerificationFrame
+): void {
+  const fact = tx
+    .prepare<SqlRow>("SELECT * FROM state_fact WHERE fact_id = :fact_id")
+    .get({ fact_id: prepared.factId });
+  const factMember = prepared.sortedMembers[1];
+  if (
+    fact === undefined ||
+    factMember === undefined ||
+    stateRowAfterHash(STATE_FACT_SCHEMA, rowJsonOf(fact)) !== factMember.after_hash
+  ) {
+    throw divergenceError("state_fact_after_hash_mismatch");
+  }
+  const verification = tx
+    .prepare<SqlRow>(
+      "SELECT * FROM fact_verification WHERE fact_id = :fact_id AND verifier_ref = :verifier_ref"
+    )
+    .get({ fact_id: prepared.factId, verifier_ref: prepared.verifierRef });
+  const verificationMember = prepared.sortedMembers[2];
+  if (
+    verification === undefined ||
+    verificationMember === undefined ||
+    stateRowAfterHash(FACT_VERIFICATION_SCHEMA, rowJsonOf(verification)) !==
+      verificationMember.after_hash
+  ) {
+    throw divergenceError("fact_verification_after_hash_mismatch");
+  }
+}
+
+/**
+ * Creates the narrow Storage commit port for one fact-verification frame.
+ *
+ * The Kernel stage runs inside the same single writer gate and `BEGIN
+ * IMMEDIATE`; it returns the frozen internal event and both complete physical
+ * after-images. Storage re-reads the real before-image, validates the frozen
+ * frame and before-image before append, writes the frame, projects the two
+ * state rows plus ledger/commit records, and reads both rows back before
+ * COMMIT. A projection or readback failure is post-fsync and fences the era.
+ */
+export function createFndFactVerificationCommitPort(
+  options: StateRowWriterOptions
+): FndFactVerificationCommitPort {
+  const now = options.now ?? ((): number => Date.now());
+  return {
+    async commitGated(
+      input: FndVerificationCommitRequest
+    ): Promise<FndVerificationCommitOutcome> {
+      if (OPEN_GATES.has(options.connection)) {
+        return failure("not_written", schemaError("stage", "nested_live_commit_forbidden"));
+      }
+      try {
+        options.connection.exec("BEGIN IMMEDIATE");
+      } catch (error) {
+        return failure(
+          "not_written",
+          mapSqliteFailure(error, "storage.state_row", "begin_immediate")
+        );
+      }
+      OPEN_GATES.add(options.connection);
+      let phase: "precommit" | "execute" = "precommit";
+      try {
+        const tx = options.connection as unknown as Tx;
+        let plan: FndVerificationPlan | null = null;
+        let stageError: ErrorEnvelope | null = null;
+        try {
+          const result = input.stage(new LiveReadTxImpl(tx));
+          if (isThenable(result)) {
+            stageError = schemaError("stage", "callback_must_be_synchronous");
+          } else if (!result.ok) {
+            stageError = result.error;
+          } else {
+            plan = result.value;
+          }
+        } catch (error) {
+          stageError = preAppendFailure(error, "stage_callback");
+        }
+        if (stageError !== null || plan === null) {
+          rollback(options.connection);
+          return failure("not_written", stageError ?? schemaError("stage", "no_plan"));
+        }
+        const committedPlan: FndVerificationPlan = plan;
+        if (typeof committedPlan.project !== "function") {
+          rollback(options.connection);
+          return failure("not_written", schemaError("plan.project", "missing"));
+        }
+        const stagedNow = now();
+        const prepared = prepareFactVerificationFrame(
+          tx,
+          input.binding,
+          committedPlan,
+          stagedNow
+        );
+        if (!prepared.ok) {
+          rollback(options.connection);
+          return failure("not_written", prepared.error);
+        }
+        const preparedFrame = prepared.value;
+        phase = "execute";
+        const executed = executeGatedFrame(options, {
+          sortedMembers: preparedFrame.sortedMembers,
+          batch_hash: preparedFrame.batchHash,
+          staged_now: stagedNow,
+          project(projectTx, receipt) {
+            projectFactVerificationFrame(
+              projectTx,
+              receipt,
+              committedPlan,
+              preparedFrame,
+              stagedNow
+            );
+          },
+          verifyBeforeCommit(verifyTx) {
+            verifyFactVerificationProjection(verifyTx, preparedFrame);
+          }
+        });
+        if (!executed.ok) {
+          if (executed.commit_state === "not_written") {
+            rollback(options.connection);
+          }
+          return failure(executed.commit_state, executed.error);
+        }
+        return {
+          ok: true,
+          commit_state: "committed",
+          receipt: executed.receipt,
+          value: null
+        };
+      } catch (error) {
+        rollback(options.connection);
+        if (phase === "precommit") {
+          return failure(
+            "not_written",
+            preAppendFailure(error, "fact_verification_precommit")
+          );
+        }
+        fenceWriter(options);
+        return failure(
+          "unknown_recovery_required",
+          isErrorEnvelope(error)
+            ? error
+            : mapSqliteFailure(error, "storage.state_row", "fact_verification_execute")
+        );
+      } finally {
+        OPEN_GATES.delete(options.connection);
+      }
     }
   };
 }

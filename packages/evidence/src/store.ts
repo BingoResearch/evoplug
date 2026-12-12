@@ -11,6 +11,7 @@ import {
   canonicalJsonText,
   err,
   hashBytes,
+  hashUtf8,
   isHash,
   ok,
   type ErrorEnvelope,
@@ -863,10 +864,11 @@ export function createEvdStateWriter(deps: EvdWriterDeps): EvdStateWritePort {
         schema_version: "rsi.semantic_backend_capability/1",
         capability_hash: capability.capability_hash,
       };
+      const version = Math.max(1, (input.expected_previous_version ?? 0) + 1);
       const row: EvdServiceProfileRow = {
-        profile_id: newIdFromCapability(capability.capability_key),
+        profile_id: newIdFromCapability(capability.capability_key, version),
         profile_key: capability.capability_key,
-        profile_version: Math.max(1, (input.expected_previous_version ?? 0) + 1),
+        profile_version: version,
         acceptance_status: "shadow_only",
         production_use: false,
         body_json: profileBody,
@@ -926,16 +928,21 @@ function profileRowFor(
   expected: number | null,
   now: number
 ): EvdServiceProfileRow {
+  const version = Math.max(1, (expected ?? 0) + 1);
+  // Every version of one content key needs its own row identity. Deriving the
+  // id from the key alone made the second version collide with the first on
+  // the primary key, so a repeated `setup jev` could never supersede a profile.
+  const profileId = newIdProfile(profile.profile_key, version);
   return {
-    profile_id: newIdProfile(profile.profile_key),
+    profile_id: profileId,
     profile_key: profile.profile_key,
-    profile_version: Math.max(1, (expected ?? 0) + 1),
+    profile_version: version,
     acceptance_status: profile.acceptance.status,
     production_use: profile.acceptance.status === "eligible" && profile.production_use,
     body_json: {
       ...profile,
-      profile_id: newIdProfile(profile.profile_key),
-      profile_version: Math.max(1, (expected ?? 0) + 1),
+      profile_id: profileId,
+      profile_version: version,
       created_at: now,
     },
     row_version: 0,
@@ -943,13 +950,23 @@ function profileRowFor(
   };
 }
 
-function newIdProfile(profileKey: Hash): Id {
-  const hex = profileKey.slice("sha256:".length, "sha256:".length + 26).toUpperCase();
+function newIdProfile(
+  profileKey: Hash,
+  profileVersion: number
+): Id {
+  // Version 1 keeps the historical key-derived id so existing homes and
+  // fixtures stay readable; only later versions need a distinct identity.
+  const hex = profileVersion === 1
+    ? profileKey.slice("sha256:".length, "sha256:".length + 26).toUpperCase()
+    : hashUtf8(`${profileKey}#${profileVersion}`).slice(
+        "sha256:".length,
+        "sha256:".length + 26
+      ).toUpperCase();
   return `svcp:${hex}` as Id;
 }
 
-function newIdFromCapability(capabilityKey: Hash): Id {
-  return newIdProfile(capabilityKey);
+function newIdFromCapability(capabilityKey: Hash, capabilityVersion: number): Id {
+  return newIdProfile(capabilityKey, capabilityVersion);
 }
 
 /* ------------------------------------------------------------------ */

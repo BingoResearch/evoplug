@@ -118,7 +118,7 @@ export function computeImplementationHash(input: AdapterManifestInput): Hash {
  * sorted and relative to the adapter package root.
  */
 export const STEP_IMPLEMENTATION_FILES: readonly AdapterManifestFile[] = Object.freeze([
-  { path: "runtime/entry.ts", sha256: "sha256:e48e08e71b911c620c59f7000ee970e1df57abb6934dbe797ec4131f3ab6b4c8" },
+  { path: "runtime/entry.ts", sha256: "sha256:8a8d517b07006ae4997834f3193e9d678c44478f3b119f2c9476a7ecf91018d0" },
   { path: "runtime/upload-gate.ts", sha256: "sha256:11cc9d054816aba90a7c6bc4f2cf407da3a82d945bdf8e28ff1f4f5a2c844830" },
   { path: "src/adapter.ts", sha256: "sha256:fe56f6f0da2bb8e19ded20e5692887d5cd61095366b425857a9780d6e4b16bd6" },
   { path: "src/capabilities.ts", sha256: "sha256:1726d1313f99a9da19ec170dd45200a9441f74b9db63f30ac4fb96e0aad58d78" },
@@ -127,10 +127,10 @@ export const STEP_IMPLEMENTATION_FILES: readonly AdapterManifestFile[] = Object.
   { path: "src/descriptor.ts", sha256: "sha256:67e4caf7258134d456ba223ed448b076bb7bd891d31a134197c8990fc61ae593" },
   { path: "src/events.ts", sha256: "sha256:ab19fcc27617cf9750ab05cdbb6029e88af806f4367438a7dbbc741640e01212" },
   { path: "src/facts.ts", sha256: "sha256:6e4c6fd850d99ee7402810392ce045e07cd0f49325a3feebbfaa004b7c4b5f0a" },
-  { path: "src/generation-spec.ts", sha256: "sha256:c04fa4a0d1ccbbf55a9d8dc41a4c3c6fc855ed35df318005c19f3656ab0ba1d2" },
+  { path: "src/generation-spec.ts", sha256: "sha256:421054302c5cb6a9fd3c2088ad318933e10be9f1ba8f803161070433f481d443" },
   { path: "src/index.ts", sha256: "sha256:755e45db117c12d329afe0c7f778d107d525577ce8f2946ab14c68e079d66165" },
   { path: "src/node-types.d.ts", sha256: "sha256:d727842c89bbaca4ae2f90f13a6e122e4ed215748896e69af69803b960110a34" },
-  { path: "src/normalize.ts", sha256: "sha256:1ff5f4bfb6c14a7243daa046ec4950c1087847f685b36c69696b569b1a8ebac7" },
+  { path: "src/normalize.ts", sha256: "sha256:f696293af170e86f0b831de05fa685538599968da1fe9bccf1e9d9b557ade1b2" },
   { path: "src/payload.ts", sha256: "sha256:a1828d502888f5d7e75ecf9d326fd251e0f2829423468b72d3353df682e7327e" },
   { path: "src/probe-spec.ts", sha256: "sha256:3a5ead833047bf10945a6d0dac46ef5bb09fb0f79e73f1c792f28eda920296fe" },
   { path: "src/registration.ts", sha256: "sha256:0e4e965b44f5ec17845d9255f739c81fb8f3be73c034bd5e7e8ef12fd8086feb" }

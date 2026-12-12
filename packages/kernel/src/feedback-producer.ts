@@ -42,6 +42,8 @@ import {
 import type { SqliteConnection } from "@evoplug/storage";
 import type { CommittedHostEvent } from "./online-pipeline.js";
 import { isKernelProbeEvent } from "./probe-session.js";
+import { createRequirementProducer } from "./requirement-producer.js";
+import type { RequirementSourceCommand, RequirementSourceRecordedOutcome } from "./requirement-source.js";
 
 /* ------------------------------------------------------------------ */
 /* Public vocabulary                                                   */
@@ -103,7 +105,10 @@ export interface FeedbackSkippedOutcome {
   readonly detail: string;
 }
 
-export type FeedbackOutcome = FeedbackRecordedOutcome | FeedbackSkippedOutcome;
+export type FeedbackOutcome =
+  | FeedbackRecordedOutcome
+  | FeedbackSkippedOutcome
+  | RequirementSourceRecordedOutcome;
 
 export type FeedbackRecoveryStopReason = "complete" | "item_limit" | "wall_limit";
 
@@ -141,7 +146,15 @@ export const DEFAULT_FEEDBACK_RECOVERY_MAX_ITEMS = 25;
 export const DEFAULT_FEEDBACK_RECOVERY_MAX_WALL_MS = 30_000;
 export const DEFAULT_FEEDBACK_RECOVERY_MAX_ATTEMPTS = 3;
 
+export interface SourceRecordHandle {
+  /** Processes one committed event through the same intake queue. */
+  process(event_id: Id<"ev">): Promise<Result<FeedbackOutcome, ErrorEnvelope>>;
+  drain(): Promise<void>;
+}
+
 export interface FeedbackIntakePort {
+  /** Stops accepting new work; already queued work still drains. */
+  close(): void;
   /**
    * Observes a committed (already ACKed) event. Returns a promise that settles
    * when this event is processed; the caller may await it in the background
@@ -176,6 +189,10 @@ export interface FeedbackIntakeDeps {
   readonly ledger: LedgerPorts;
   readonly sources: Pick<SourceRefPort, "resolve">;
   readonly now: () => number;
+  /** One service instance shared with the structured source command. */
+  readonly requirements?: RequirementService;
+  /** Closed structured source dispatch; omitted keeps the legacy path only. */
+  readonly requirement_source?: RequirementSourceCommand;
   readonly classifier?: FeedbackIntentClassifier;
   /**
    * Observes intake outcomes. The online path stays silent by default; the app
@@ -242,9 +259,15 @@ function recorded(outcome: FeedbackRecordedOutcome): Result<FeedbackOutcome, Err
 
 export function createFeedbackIntake(deps: FeedbackIntakeDeps): FeedbackIntakePort {
   const feedback = new FeedbackService(deps.ledger);
-  const requirements = new RequirementService(deps.ledger);
+  const requirements = deps.requirements ?? new RequirementService(deps.ledger);
+  const requirementProducer = createRequirementProducer({
+    ledger: deps.ledger,
+    requirements,
+    sources: deps.sources
+  });
   const seen: FeedbackOutcome[] = [];
   const failures: ErrorEnvelope[] = [];
+  let closed = false;
   let queue: Promise<void> = Promise.resolve();
   let pending = 0;
   let idleWaiters: Array<() => void> = [];
@@ -269,6 +292,28 @@ export function createFeedbackIntake(deps: FeedbackIntakeDeps): FeedbackIntakePo
       }
     });
     return next;
+  }
+
+  function closedError(): ErrorEnvelope {
+    return makeErrorEnvelope({
+      code: "E_CANCELLED",
+      category: "deadline",
+      message_key: "error.cancelled",
+      stage: "feedback_intake",
+      details: { kind: "none" }
+    });
+  }
+
+  function closedSummary(): FeedbackRecoverySummary {
+    return {
+      scanned: 0,
+      recorded: 0,
+      skipped: 0,
+      failed: 0,
+      terminal_failed: 0,
+      remaining: 0,
+      stopped_reason: "complete"
+    };
   }
 
   function record(outcome: FeedbackOutcome): void {
@@ -312,6 +357,9 @@ export function createFeedbackIntake(deps: FeedbackIntakeDeps): FeedbackIntakePo
             AND NOT EXISTS (
               SELECT 1 FROM feedback f WHERE f.source_event_id = e.event_id
             )
+            AND NOT EXISTS (
+              SELECT 1 FROM requirement_op op WHERE op.source_event_id = e.event_id
+            )
             ${terminalGuard}
           ORDER BY e.commit_seq ASC, e.event_id ASC
           LIMIT :limit`
@@ -339,6 +387,9 @@ export function createFeedbackIntake(deps: FeedbackIntakeDeps): FeedbackIntakePo
                  OR (e.event_type = 'input.received' AND :has_classifier = 1))
             AND NOT EXISTS (
               SELECT 1 FROM feedback f WHERE f.source_event_id = e.event_id
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM requirement_op op WHERE op.source_event_id = e.event_id
             )
             ${terminalGuard}`
       )
@@ -445,6 +496,7 @@ export function createFeedbackIntake(deps: FeedbackIntakeDeps): FeedbackIntakePo
   async function runRecoveryBatch(
     options?: FeedbackRecoveryBatchOptions
   ): Promise<FeedbackRecoverySummary> {
+    if (closed) return closedSummary();
     const maxItems = options?.max_items ?? DEFAULT_FEEDBACK_RECOVERY_MAX_ITEMS;
     const maxWallMs = options?.max_wall_ms ?? DEFAULT_FEEDBACK_RECOVERY_MAX_WALL_MS;
     const maxAttempts = options?.max_attempts ?? DEFAULT_FEEDBACK_RECOVERY_MAX_ATTEMPTS;
@@ -473,7 +525,7 @@ export function createFeedbackIntake(deps: FeedbackIntakeDeps): FeedbackIntakePo
         }
         continue;
       }
-      if (outcome.value.status === "recorded") {
+      if (outcome.value.status === "recorded" || outcome.value.status === "source_recorded") {
         clearRecovery(eventId);
         recordedCount += 1;
       } else {
@@ -573,82 +625,6 @@ export function createFeedbackIntake(deps: FeedbackIntakeDeps): FeedbackIntakePo
     const stored = await deps.ledger.blobs.putText(canonicalJsonText(envelope));
     if (!stored.ok) return stored;
     return { ok: true, status: "ok", value: stored.value.source_ref };
-  }
-
-  async function existingProposal(
-    source: LedgerSourceEvent
-  ): Promise<{ readonly op_id: Id<"reqop">; readonly requirement_id: Id<"req"> | null } | null> {
-    const ops = await deps.ledger.projection.listRequirementOpRows({
-      task_id: source.task_id,
-      branch_id: source.branch_id,
-      watermark: source.watermark
-    });
-    if (!ops.ok) return null;
-    const match = [...ops.value]
-      .reverse()
-      .find((op) => op.source_event_id === source.event_id);
-    if (match === undefined) return null;
-    return { op_id: match.op_id, requirement_id: match.created_requirement_id };
-  }
-
-  async function propose(input: {
-    readonly source: LedgerSourceEvent;
-    readonly kind: "correction" | "new_goal";
-    readonly target: Id<"issue">;
-    readonly quote_ref: SourceRef;
-    readonly statement_text: string;
-  }): Promise<
-    Result<
-      { readonly op_id: Id<"reqop">; readonly requirement_id: Id<"req"> | null },
-      ErrorEnvelope
-    >
-  > {
-    const existing = await existingProposal(input.source);
-    if (existing !== null) return { ok: true, status: "ok", value: existing };
-
-    const sourceEvent: LedgerSourceEvent = input.source;
-    const draft: RequirementOpDraft = {
-      schema_version: "rsi.requirement_op/1",
-      task_id: sourceEvent.task_id,
-      branch_id: sourceEvent.branch_id,
-      source_event_id: sourceEvent.event_id,
-      actor_origin: sourceEvent.origin,
-      directive_strength: sourceEvent.directive_strength ?? "ambiguous",
-      op: "add",
-      target_requirement_id: null,
-      superseded_requirement_ids: [],
-      statement_text: input.statement_text,
-      scope: EMPTY_SCOPE,
-      acceptance: [],
-      source_quote_ref: input.quote_ref,
-      source_text_hash: hashUtf8(input.statement_text)
-    };
-    const result = await requirements.recordRequirementOps({
-      binding: {
-        task_id: sourceEvent.task_id,
-        branch_id: sourceEvent.branch_id,
-        input_epoch: sourceEvent.input_epoch ?? 1,
-        goal_version: sourceEvent.goal_version,
-        config_version: sourceEvent.config_version,
-        watermark: sourceEvent.watermark
-      },
-      source_event_id: sourceEvent.event_id,
-      // Model/extractor inference is always `proposed`; only an explicit
-      // human confirm may apply it later.
-      results: [
-        { draft, extractor_status: "proposed", conflict_requirement_ids: [] }
-      ],
-      constraints: []
-    });
-    if (!result.ok) return result;
-    return {
-      ok: true,
-      status: "ok",
-      value: {
-        op_id: result.value.op_ids[0] ?? ("" as Id<"reqop">),
-        requirement_id: result.value.requirement_ids[0] ?? null
-      }
-    };
   }
 
   /**
@@ -765,6 +741,13 @@ export function createFeedbackIntake(deps: FeedbackIntakeDeps): FeedbackIntakePo
     if (isKernelProbeEvent(deps.connection, eventId)) {
       return skipped(eventId, "non_human", "probe_session");
     }
+    if (deps.requirement_source !== undefined) {
+      const structured = await deps.requirement_source.process(eventId);
+      if (!structured.ok) return structured;
+      if (structured.value.status === "source_recorded") {
+        return { ok: true, status: "ok", value: structured.value };
+      }
+    }
     const row = readEvent(eventId);
     if (row === null) return skipped(eventId, "event_missing", "no committed event_log row");
     const payload = parsePayload(row);
@@ -779,6 +762,22 @@ export function createFeedbackIntake(deps: FeedbackIntakeDeps): FeedbackIntakePo
 
     const contentRef = contentRefOf(payload);
     if (contentRef === null) return skipped(eventId, "no_content", "content_ref missing");
+
+    // EC-9: an unknown-origin limit becomes an `unverified_constraint` before
+    // any classifier runs. It creates no requirement and grants no authority;
+    // the row exists only so conflict detection can abstain instead of
+    // silently dropping or enforcing the claim.
+    if (payload.kind === "input.received" && source.origin === "unknown") {
+      const content = await readContent(contentRef);
+      if (content !== null && content.trim().length > 0) {
+        const constrained = await requirementProducer.recordUnknownConstraint({
+          source,
+          content,
+          content_ref: contentRef
+        });
+        if (!constrained.ok) return constrained;
+      }
+    }
 
     let kind: FeedbackKind | null = null;
     let target: Id<"issue"> | null = null;
@@ -831,12 +830,12 @@ export function createFeedbackIntake(deps: FeedbackIntakeDeps): FeedbackIntakePo
     }
 
     const needsTarget = kind === "correction" || kind === "new_goal";
-    // A typed-user correction also becomes a `proposed` requirement, so the
-    // statement must be retrievable before any write. Read the feedback text
-    // before the row is recorded: a correction that cannot be decoded must not
-    // leave a `recorded` feedback row with no requirement.
+    // A typed-user correction or new goal also becomes a `proposed`
+    // requirement, so the statement must be retrievable before any write. Read
+    // the feedback text before the row is recorded: a statement that cannot be
+    // decoded must not leave a `recorded` feedback row with no requirement.
     let statementText: string | null = null;
-    if (needsTarget && (target !== null || (typedUser && kind === "correction"))) {
+    if (needsTarget && (target !== null || typedUser)) {
       statementText = await readContent(contentRef);
       if (statementText === null || statementText.trim().length === 0) {
         return skipped(eventId, "content_unavailable", "feedback text is not retrievable");
@@ -900,39 +899,40 @@ export function createFeedbackIntake(deps: FeedbackIntakeDeps): FeedbackIntakePo
       if (statementText === null) {
         return skipped(eventId, "content_unavailable", "feedback text is not retrievable");
       }
-      const proposal = await propose({
+      // EC-9: the same statement can be an add, a clarification of an existing
+      // requirement, or a restatement. The delta producer decides which one
+      // from the frozen text and the current requirement head; it still emits
+      // only `proposed` ops.
+      const delta = await requirementProducer.recordDelta({
         source,
-        kind: kind === "correction" ? "correction" : "new_goal",
-        target,
-        quote_ref: quoteRef,
-        statement_text: statementText
+        content: statementText,
+        quote_ref: quoteRef
       });
-      if (!proposal.ok) return proposal;
-      requirementOpId = proposal.value.op_id;
-      requirementId = proposal.value.requirement_id;
+      if (!delta.ok) return delta;
+      requirementOpId = delta.value?.op_id ?? null;
+      requirementId = delta.value?.requirement_id ?? null;
     } else if (humanVerified && kind === "acceptance" && target !== null) {
       const confirmed = await confirmFromAcceptance({ source, target, quote_ref: quoteRef });
       if (!confirmed.ok) return confirmed;
       confirmation = confirmed.value.status;
       requirementOpId = confirmed.value.op_id;
-    } else if (typedUser && kind === "correction") {
+    } else if (typedUser && needsTarget) {
       // Summary design §4.2: a host-typed user field may produce a `proposed`
-      // requirement, never an applied one. `RequirementService` downgrades the
-      // op because the source origin is `user`, so the goal version is
-      // untouched and only an explicit human acceptance can apply it.
+      // requirement for a correction or a new goal, never an applied one.
+      // `RequirementService` downgrades the op because the source origin is
+      // `user`, so the goal version is untouched and only an explicit human
+      // acceptance can apply it.
       if (statementText === null) {
         return skipped(eventId, "content_unavailable", "feedback text is not retrievable");
       }
-      const proposal = await propose({
+      const delta = await requirementProducer.recordDelta({
         source,
-        kind: "correction",
-        target: target ?? ("issue:unbound" as Id<"issue">),
-        quote_ref: quoteRef,
-        statement_text: statementText
+        content: statementText,
+        quote_ref: quoteRef
       });
-      if (!proposal.ok) return proposal;
-      requirementOpId = proposal.value.op_id;
-      requirementId = proposal.value.requirement_id;
+      if (!delta.ok) return delta;
+      requirementOpId = delta.value?.op_id ?? null;
+      requirementId = delta.value?.requirement_id ?? null;
     }
 
     const goalBefore = source.goal_version;
@@ -978,17 +978,25 @@ export function createFeedbackIntake(deps: FeedbackIntakeDeps): FeedbackIntakePo
   }
 
   return {
+    close(): void {
+      closed = true;
+    },
     async onCommitted(event: CommittedHostEvent): Promise<void> {
-      if (event.receipt.duplicate) return;
+      if (closed || event.receipt.duplicate) return;
       await consume(event.receipt.event_id as Id<"ev">);
     },
     async process(eventId: Id<"ev">): Promise<Result<FeedbackOutcome, ErrorEnvelope>> {
-      return processEvent(eventId);
+      if (closed) return { ok: false, status: "rejected", error: closedError() };
+      // The explicit entry shares the hook/recovery queue. A direct call could
+      // race the post-commit hook and write a second op for one source event.
+      return schedule(eventId);
     },
     async recover(): Promise<FeedbackRecoverySummary> {
+      if (closed) return closedSummary();
       return recoverAll();
     },
     async recoverBatch(options?: FeedbackRecoveryBatchOptions): Promise<FeedbackRecoverySummary> {
+      if (closed) return closedSummary();
       // The batch is one queue unit: `drain()` observes it, and no row is
       // scheduled behind it that could run after the caller thinks it stopped.
       return enqueue(() => runRecoveryBatch(options));

@@ -23,10 +23,12 @@ export * from "./journal/frame.js";
 export * from "./journal/payload.js";
 export * from "./journal/reader.js";
 export * from "./journal/writer.js";
+export * from "./journal/lookup.js";
 export * from "./journal/era.js";
 export * from "./journal/state.js";
 export * from "./journal/commit-record.js";
 export * from "./journal/commit.js";
+export * from "./journal/locator.js";
 export * from "./journal/internal-events.js";
 
 export * from "./blob/store.js";

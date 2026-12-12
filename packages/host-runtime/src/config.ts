@@ -20,6 +20,7 @@ import {
   type HostRuntimeConfigBehavior,
   type HostRuntimeConfigIpc,
   type HostRuntimeConfigLog,
+  type HostRuntimeLaunch,
   type HostRuntimeLogLevel
 } from "./artifact.js";
 import { DEFAULT_REDACT_PREFIXES } from "./redact.js";
@@ -226,6 +227,51 @@ function parseLog(value: unknown): HostRuntimeConfigLog | HostRuntimeConfigIssue
   return { path, level: level as HostRuntimeLogLevel };
 }
 
+const LAUNCH_MAX_ARGS = 64;
+const LAUNCH_MAX_ARG_CHARS = 16_384;
+
+/**
+ * Parses one `kernel_launch` / `cli` object. Both are optional config fields;
+ * an empty argv or a non-string member fails closed instead of producing a
+ * half-executable command line.
+ */
+function parseLaunch(value: unknown, path: string): HostRuntimeLaunch | HostRuntimeConfigIssue {
+  if (!isRecord(value)) {
+    return issue(`${path}_shape`, path, "object");
+  }
+  const keyIssue = hasOnlyKeys(value, ["argv", "cwd"], `${path}.`);
+  if (keyIssue !== null) {
+    return keyIssue;
+  }
+  const missing = requiredKeys(value, ["argv"], `${path}.`);
+  if (missing !== null) {
+    return missing;
+  }
+  const argvValue = value["argv"];
+  if (!Array.isArray(argvValue) || argvValue.length === 0 || argvValue.length > LAUNCH_MAX_ARGS) {
+    return issue(`${path}_argv`, `${path}.argv`, "non_empty_array");
+  }
+  for (let index = 0; index < argvValue.length; index += 1) {
+    const member = argvValue[index];
+    if (
+      typeof member !== "string" ||
+      member.length === 0 ||
+      member.length > LAUNCH_MAX_ARG_CHARS ||
+      member.includes("\0")
+    ) {
+      return issue(`${path}_argv`, `${path}.argv[${String(index)}]`, "non_empty_string");
+    }
+  }
+  const cwd = value["cwd"];
+  if (cwd !== undefined && (!isNonEmptyString(cwd) || !isAbsolute(cwd) || cwd.includes("\0"))) {
+    return issue(`${path}_cwd`, `${path}.cwd`, "absolute_path");
+  }
+  return {
+    argv: argvValue as string[],
+    ...(cwd === undefined ? {} : { cwd })
+  };
+}
+
 /**
  * Parses and validates a config value. Unknown fields are rejected; optional
  * `socket_path`/`token_path` are preserved only when present.
@@ -247,13 +293,16 @@ export function parseHostRuntimeConfig(value: unknown): HostRuntimeConfigParseRe
     "ipc",
     "behavior",
     "log",
+    "kernel_launch",
+    "cli",
     "created_at"
   ];
   const keyIssue = hasOnlyKeys(value, known, "");
   if (keyIssue !== null) {
     return { ok: false, issue: keyIssue };
   }
-  const missing = requiredKeys(value, known.filter((key) => key !== "host_version"), "");
+  const optional = new Set(["host_version", "kernel_launch", "cli"]);
+  const missing = requiredKeys(value, known.filter((key) => !optional.has(key)), "");
   if (missing !== null) {
     return { ok: false, issue: missing };
   }
@@ -304,6 +353,22 @@ export function parseHostRuntimeConfig(value: unknown): HostRuntimeConfigParseRe
   if ("code" in log) {
     return { ok: false, issue: log };
   }
+  let kernelLaunch: HostRuntimeLaunch | undefined;
+  if (value["kernel_launch"] !== undefined) {
+    const parsed = parseLaunch(value["kernel_launch"], "kernel_launch");
+    if ("code" in parsed) {
+      return { ok: false, issue: parsed };
+    }
+    kernelLaunch = parsed;
+  }
+  let cli: HostRuntimeLaunch | undefined;
+  if (value["cli"] !== undefined) {
+    const parsed = parseLaunch(value["cli"], "cli");
+    if ("code" in parsed) {
+      return { ok: false, issue: parsed };
+    }
+    cli = parsed;
+  }
   const createdAt = value["created_at"];
   if (!isSafeNonNegativeInt(createdAt)) {
     return { ok: false, issue: issue("created_at", "created_at", "safe_non_negative_integer") };
@@ -323,6 +388,8 @@ export function parseHostRuntimeConfig(value: unknown): HostRuntimeConfigParseRe
       ipc,
       behavior,
       log,
+      ...(kernelLaunch === undefined ? {} : { kernel_launch: kernelLaunch }),
+      ...(cli === undefined ? {} : { cli }),
       created_at: createdAt
     }
   };

@@ -170,6 +170,9 @@ export function decideAutomatic(input: AutoDecisionInput): TriggerDecision {
   if (!input.boundary.candidate) {
     return { decision: "skip", reason: "not_boundary_candidate", staged: false };
   }
+  // DD-TRG-006: `require_stable_boundary` is fixed `true`. Unknown is treated
+  // exactly like pending for the gate but keeps its own reason; it never
+  // reaches the enqueue path and never becomes a stable snapshot.
   if (input.boundary.pending_state === "pending") {
     return { decision: "defer", reason: "stable_boundary_pending", staged: false };
   }
@@ -245,7 +248,18 @@ export function decideExplicit(input: ExplicitDecisionInput): TriggerDecision {
     return { decision: "enqueue", reason: "explicit_stage", staged: true };
   }
   if (input.boundary.pending_state === "pending" || input.boundary.pending_state === "unknown") {
-    return { decision: "defer", reason: "stable_boundary_pending", staged: false };
+    // `require_stable_boundary` is a fixed `true`: both a known pending entry
+    // and an unknown pending fact close the non-staged explicit path. Keep the
+    // reason distinct so `unknown` is never recorded as if the host had
+    // reported pending work.
+    return {
+      decision: "defer",
+      reason:
+        input.boundary.pending_state === "pending"
+          ? "stable_boundary_pending"
+          : "stable_boundary_unknown",
+      staged: false
+    };
   }
   if (!input.boundary.stable && input.boundary.pending_state === "none") {
     return { decision: "enqueue", reason: "explicit_stage", staged: true };

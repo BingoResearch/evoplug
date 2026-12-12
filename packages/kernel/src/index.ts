@@ -33,6 +33,8 @@ export * from "./review-experience-ports.js";
 export * from "./review-worker-loop.js";
 export * from "./review-handoff-delivery.js";
 export * from "./services.js";
+export * from "./fact-producer.js";
+export * from "./fact-verification-commit.js";
 export * from "./drain-timeout.js";
 export * from "./default-decision-delivery.js";
 export * from "./outbox-worker.js";
@@ -74,9 +76,11 @@ export * from "./evidence-supplement-writer.js";
 export * from "./workspace-read-port.js";
 export * from "./default-evidence-composition.js";
 export * from "./jev-provisioning.js";
+export * from "./jev-credentials.js";
 export * from "./default-evidence-writer.js";
 export * from "./default-question-planner.js";
 export * from "./online-preparation.js";
+export * from "./prompt-reminder.js";
 export * from "./delivery-expiry.js";
 export {
   DELIVERY_COLUMNS,
@@ -89,7 +93,20 @@ export {
 export * from "./delivery-transition.js";
 export * from "./generation/cli-backend.js";
 export * from "./generation/failure-hints.js";
-export * from "./generation/content-rules/1.js";
+// The generation chain reads the current version. `content-rules/1` stays
+// exported under the `*_V1` names for replay of historical proposals.
+export * from "./generation/content-rules/2.js";
+export {
+  CONTENT_RULES_VERSION as CONTENT_RULES_VERSION_V1,
+  CONTENT_RULE_OBJECT_ORDER as CONTENT_RULE_OBJECT_ORDER_V1,
+  CONTENT_RULE_SECTIONS as CONTENT_RULE_SECTIONS_V1,
+  INSTRUCTIONS_RULES as INSTRUCTIONS_RULES_V1,
+  MEMORY_RULES as MEMORY_RULES_V1,
+  SKILL_BODY_RULES as SKILL_BODY_RULES_V1,
+  SKILL_DESCRIPTION_RULES as SKILL_DESCRIPTION_RULES_V1,
+  contentRulesForObjectTypes as contentRulesForObjectTypesV1,
+  type ContentRuleObjectType as ContentRuleObjectTypeV1
+} from "./generation/content-rules/1.js";
 export { redactCredentialMaterial } from "@evoplug/review";
 export * from "./host-human-attestation.js";
 export * from "./host-human-confirmation.js";

@@ -82,19 +82,125 @@ export function isOutcomeBoundary(payload: unknown, hostEvent?: string): boolean
   );
 }
 
-/** A committed tool call without its result keeps the task `active`. */
-function hasPendingTool(connection: SqliteConnection, branchId: string): boolean {
-  const row = connection
-    .prepare<SqlRow>(
-      `SELECT
-         SUM(CASE WHEN event_type = 'tool.call' THEN 1 ELSE 0 END) AS calls,
-         SUM(CASE WHEN event_type = 'tool.result' THEN 1 ELSE 0 END) AS results
-       FROM event_log WHERE branch_id = :branch_id`
-    )
-    .get({ branch_id: branchId });
-  const calls = Number(row?.["calls"] ?? 0);
-  const results = Number(row?.["results"] ?? 0);
-  return calls > results;
+/**
+ * Runtime-stream pending proof (closure design appendix C.1, DD-TRG-006).
+ *
+ * The host hook is not the source of truth for pending work: Claude Code's
+ * `Stop` carries no retry/async/queue-empty field at all. The committed
+ * `tool.call`/`tool.result` stream is the only authoritative proof. Pair by
+ * `tool_call_id`; only an exact one-call/one-result pairing proves `none`.
+ *
+ * A repeated `tool_call_id` within one session is not deduplicated: two calls
+ * or two results with the same id are different event identities and make the
+ * pairing ambiguous. The pairing is scoped to one session and one input epoch
+ * because a host `tool_call_id` is only unique inside its native session, and
+ * an unpaired call belongs to the input generation that produced it (the fact
+ * producer reads call evidence by session too). Pairing across sessions would
+ * treat a reused id as a duplicate or orphan; counting a crashed session's
+ * abandoned call for a later input would make every later boundary of the
+ * branch unprovable forever. Events with a missing epoch stay in scope, so
+ * unreadable collection stays fail-closed instead of silently proving `none`.
+ *
+ * A boundary read also passes its watermark so later commits cannot rewrite an
+ * earlier boundary; the outcome path omits the watermark and keeps
+ * current-task semantics.
+ */
+export type RuntimePendingProof = "none" | "pending" | "unknown";
+
+export interface RuntimePendingScope {
+  /** Pair only inside this FND session; omitted reads the whole branch. */
+  readonly session_id?: string;
+  /** Pair only inside this input epoch; omitted reads every epoch. */
+  readonly input_epoch?: number;
+  /** Ignore events committed after this branch watermark. */
+  readonly watermark?: number;
+}
+
+export function runtimePendingProof(
+  connection: SqliteConnection,
+  branchId: string,
+  scope: RuntimePendingScope = {}
+): RuntimePendingProof {
+  const sessionId = scope.session_id ?? null;
+  const inputEpoch = scope.input_epoch ?? null;
+  const watermark = scope.watermark ?? null;
+  try {
+    const row = connection
+      .prepare<SqlRow>(
+        `WITH calls AS (
+           SELECT json_extract(payload_text, '$.tool_call_id') AS id,
+                  COUNT(*) AS row_count,
+                  COUNT(DISTINCT event_key) AS identity_count
+             FROM event_log
+            WHERE branch_id = :branch_id AND event_type = 'tool.call'
+              AND (:session_id IS NULL OR session_id = :session_id)
+              AND (:input_epoch IS NULL OR input_epoch IS NULL OR input_epoch = :input_epoch)
+              AND (:watermark IS NULL OR watermark <= :watermark)
+            GROUP BY id
+         ), results AS (
+           SELECT json_extract(payload_text, '$.tool_call_id') AS id,
+                  COUNT(*) AS row_count,
+                  COUNT(DISTINCT event_key) AS identity_count
+             FROM event_log
+            WHERE branch_id = :branch_id AND event_type = 'tool.result'
+              AND (:session_id IS NULL OR session_id = :session_id)
+              AND (:input_epoch IS NULL OR input_epoch IS NULL OR input_epoch = :input_epoch)
+              AND (:watermark IS NULL OR watermark <= :watermark)
+            GROUP BY id
+         )
+         SELECT
+           (SELECT COUNT(*) FROM calls WHERE id IS NULL) AS calls_without_id,
+           (SELECT COUNT(*) FROM results WHERE id IS NULL) AS results_without_id,
+           (SELECT COUNT(*) FROM calls WHERE id IS NOT NULL
+              AND (row_count > 1 OR identity_count > 1)) AS duplicate_calls,
+           (SELECT COUNT(*) FROM results WHERE id IS NOT NULL
+              AND (row_count > 1 OR identity_count > 1)) AS duplicate_results,
+           (SELECT COUNT(*) FROM calls c LEFT JOIN results r ON r.id = c.id
+              WHERE c.id IS NOT NULL AND r.id IS NULL) AS outstanding,
+           (SELECT COUNT(*) FROM results r LEFT JOIN calls c ON c.id = r.id
+              WHERE r.id IS NOT NULL AND c.id IS NULL) AS orphan_results`
+      )
+      .get({ branch_id: branchId, session_id: sessionId, input_epoch: inputEpoch, watermark });
+    const callsWithoutId = Number(row?.["calls_without_id"] ?? 0);
+    const resultsWithoutId = Number(row?.["results_without_id"] ?? 0);
+    const duplicateCalls = Number(row?.["duplicate_calls"] ?? 0);
+    const duplicateResults = Number(row?.["duplicate_results"] ?? 0);
+    const orphanResults = Number(row?.["orphan_results"] ?? 0);
+    if (
+      callsWithoutId > 0 ||
+      resultsWithoutId > 0 ||
+      duplicateCalls > 0 ||
+      duplicateResults > 0 ||
+      orphanResults > 0
+    ) {
+      return "unknown";
+    }
+    return Number(row?.["outstanding"] ?? 0) > 0 ? "pending" : "none";
+  } catch {
+    return "unknown";
+  }
+}
+
+/**
+ * A committed tool call without its result keeps the task `active`. An
+ * unproven stream is treated the same way: no outcome is written from an
+ * unknown pending state. Outcome evaluation is current-task state, so the
+ * pairing follows the boundary's session and input epoch: an abandoned call
+ * from an earlier generation is that generation's collection defect and must
+ * not freeze the current one forever.
+ */
+function hasPendingTool(
+  connection: SqliteConnection,
+  branchId: string,
+  sessionId: string,
+  inputEpoch: number
+): boolean {
+  return (
+    runtimePendingProof(connection, branchId, {
+      session_id: sessionId,
+      input_epoch: inputEpoch
+    }) !== "none"
+  );
 }
 
 export function createOutcomeIntake(deps: OutcomeIntakeDeps): OutcomeIntake {
@@ -108,7 +214,12 @@ export function createOutcomeIntake(deps: OutcomeIntakeDeps): OutcomeIntake {
     }
     const boundary = isOutcomeBoundary(event.draft.payload, event.draft.host_event);
     const binding: VersionBinding = event.binding;
-    const pendingTool = hasPendingTool(deps.connection, binding.branch_id);
+    const pendingTool = hasPendingTool(
+      deps.connection,
+      binding.branch_id,
+      event.receipt.session_id,
+      binding.input_epoch
+    );
     try {
       deps.on_evaluated?.({
         event_type: event.draft.payload.kind,

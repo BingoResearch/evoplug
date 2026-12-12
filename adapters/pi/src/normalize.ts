@@ -13,7 +13,8 @@
  * - retry state is not serialized for boundary events.
  */
 
-import { canonicalHash, compareUtf8, type Hash } from "@evoplug/core";
+import { canonicalHash, compareUtf8, formatSourceRef, type Hash, type SourceRef } from "@evoplug/core";
+import { toolCwdMember, toolExitCodeMember } from "@evoplug/adapter-kit";
 
 import { adapterErr, adapterOk } from "./contract.js";
 import type {
@@ -43,6 +44,7 @@ import { piUnknown, PI_UNKNOWN_REASON } from "./facts.js";
 import { PI_ADAPTER_ID, PI_ADAPTER_VERSION, PI_HOST_ID, PI_HOST_VERSION, PI_IMPLEMENTATION_HASH } from "./manifest.js";
 import {
   booleanMember,
+  findTopLevelMember,
   readPiPayload,
   safeIntegerMember,
   sortedMemberNames,
@@ -289,7 +291,8 @@ function toolCallParts(raw: RawHostEvent, view: PiPayloadView): AdapterResult<Dr
       tool_call_id: callId,
       ...(parent === undefined ? {} : { parent_tool_call_id: parent }),
       tool_name: toolName,
-      arguments_ref: valueMemberRef(view, ["arguments", "args", "input"])
+      arguments_ref: valueMemberRef(view, ["arguments", "args", "input"]),
+      cwd: toolCwdMember(view.record)
     },
     originHint: "host_auto",
     rejections: [],
@@ -309,11 +312,173 @@ function toolResultParts(raw: RawHostEvent, view: PiPayloadView): AdapterResult<
       kind: "tool.result",
       tool_call_id: callId,
       status: toolResultStatus(view),
-      text_ref: textMemberRef(view, ["text", "result", "output", "content"])
+      text_ref: toolResultTextRef(view),
+      exit_code: toolExitCodeMember(view.record)
     },
     originHint: "host_auto",
     rejections: []
   });
+}
+
+/**
+ * SourceRef for the tool output itself.
+ *
+ * Pi serializes a tool result as `content: [{ type: "text", text }]`. The
+ * shared top-level reader cannot reach that member, so it fell back to the
+ * whole hook-event blob; the kernel then seeded failure signatures with
+ * volatile host fields (tool call id, wall time) and identical failures never
+ * grouped. Prefer the nested text span, then a top-level string member, then
+ * the canonical blob.
+ */
+function toolResultTextRef(view: PiPayloadView): SourceRef {
+  return (
+    toolResultContentTextRef(view) ??
+    textMemberRef(view, ["text", "result", "output", "content"])
+  );
+}
+
+function toolResultContentTextRef(view: PiPayloadView): SourceRef | null {
+  const text = view.decodedText;
+  if (text === null) {
+    return null;
+  }
+  const content = findTopLevelMember(text, "content");
+  if (content === null || text[content.start] !== "[") {
+    return null;
+  }
+  // Walk the array structurally. Only a direct `text` string member of a
+  // content item is the tool output; a textual property nested inside another
+  // item (for example `metadata.text` on an image item) is not.
+  let index = skipJsonGap(text, content.start + 1);
+  while (index < content.end) {
+    if (text[index] === "]") {
+      break;
+    }
+    let end: number | null;
+    if (text[index] === "{") {
+      const elementEnd = skipJsonComposite(text, index);
+      if (elementEnd === null) {
+        return null;
+      }
+      end = elementEnd;
+      const member = findTopLevelMember(text.slice(index, elementEnd), "text");
+      if (member !== null && text[index + member.start] === '"') {
+        const openQuote = index + member.start;
+        const closeQuote = findStringEnd(text, openQuote + 1);
+        if (closeQuote === -1) {
+          return null;
+        }
+        const formatted = formatSourceRef({
+          scheme: "blob",
+          locator: view.locator,
+          start: utf8PrefixBytes(text, openQuote + 1),
+          end: utf8PrefixBytes(text, closeQuote)
+        });
+        return formatted.ok ? formatted.value : null;
+      }
+    } else {
+      end = skipJsonValue(text, index);
+      if (end === null) {
+        return null;
+      }
+    }
+    index = skipJsonGap(text, end);
+    if (text[index] === ",") {
+      index = skipJsonGap(text, index + 1);
+    }
+  }
+  return null;
+}
+
+function skipJsonGap(text: string, start: number): number {
+  let index = start;
+  while (index < text.length) {
+    const char = text[index];
+    if (char !== " " && char !== "\t" && char !== "\n" && char !== "\r") {
+      break;
+    }
+    index += 1;
+  }
+  return index;
+}
+
+function skipJsonValue(text: string, start: number): number | null {
+  const char = text[start];
+  if (char === undefined) {
+    return null;
+  }
+  if (char === '"') {
+    const end = findStringEnd(text, start + 1);
+    return end === -1 ? null : end + 1;
+  }
+  if (char === "{" || char === "[") {
+    return skipJsonComposite(text, start);
+  }
+  let index = start;
+  while (index < text.length) {
+    const current = text[index];
+    if (
+      current === "," || current === "}" || current === "]" ||
+      current === " " || current === "\t" || current === "\n" || current === "\r"
+    ) {
+      break;
+    }
+    index += 1;
+  }
+  return index === start ? null : index;
+}
+
+function skipJsonComposite(text: string, start: number): number | null {
+  const stack: string[] = [];
+  let index = start;
+  while (index < text.length) {
+    const char = text[index];
+    if (char === '"') {
+      const end = findStringEnd(text, index + 1);
+      if (end === -1) {
+        return null;
+      }
+      index = end + 1;
+      continue;
+    }
+    if (char === "{" || char === "[") {
+      stack.push(char);
+      index += 1;
+      continue;
+    }
+    if (char === "}" || char === "]") {
+      const open = stack.pop();
+      if ((char === "}" && open !== "{") || (char === "]" && open !== "[")) {
+        return null;
+      }
+      index += 1;
+      if (stack.length === 0) {
+        return index;
+      }
+      continue;
+    }
+    index += 1;
+  }
+  return null;
+}
+
+/** Index of the closing quote of a JSON string whose body starts at `from`. */
+function findStringEnd(text: string, from: number): number {
+  for (let index = from; index < text.length; index += 1) {
+    const char = text[index];
+    if (char === "\\") {
+      index += 1;
+      continue;
+    }
+    if (char === '"') {
+      return index;
+    }
+  }
+  return -1;
+}
+
+function utf8PrefixBytes(text: string, charIndex: number): number {
+  return new TextEncoder().encode(text.slice(0, charIndex)).byteLength;
 }
 
 function agentEndParts(raw: RawHostEvent, view: PiPayloadView): DraftParts {

@@ -35,8 +35,8 @@ export const HOST_COMPATIBILITY: Readonly<Record<HostId, HostCompatibility>> = O
     command: "pi"
   }),
   "oh-my-pi": Object.freeze({
-    supported_range: ">=18.12.3 <19.0.0",
-    tested_versions: Object.freeze(["18.12.3"]),
+    supported_range: ">=18.11.3 <19.0.0",
+    tested_versions: Object.freeze(["18.11.3", "18.12.3"]),
     version_argv: Object.freeze(["--version"]),
     command: "omp"
   }),
@@ -53,14 +53,14 @@ export const HOST_COMPATIBILITY: Readonly<Record<HostId, HostCompatibility>> = O
     command: "codex"
   }),
   opencode: Object.freeze({
-    supported_range: ">=2.1.4 <3.0.0",
-    tested_versions: Object.freeze(["2.1.4"]),
+    supported_range: ">=2.0.32 <3.0.0",
+    tested_versions: Object.freeze(["2.0.32", "2.1.4"]),
     version_argv: Object.freeze(["--version"]),
     command: "opencode"
   }),
   "openhands-sdk": Object.freeze({
-    supported_range: ">=1.56.0 <2.0.0",
-    tested_versions: Object.freeze(["1.56.0"]),
+    supported_range: ">=1.45.0 <2.0.0",
+    tested_versions: Object.freeze(["1.45.0", "1.56.0"]),
     version_argv: Object.freeze([]),
     command: "python3"
   }),
@@ -89,9 +89,9 @@ export function parseHostVersionOutput(hostId: HostId, output: string): string |
     const parts = text.split("/");
     selected = parts[parts.length - 1] ?? text;
   } else if (hostId === "codex") {
-    // codex prints `<binary> <version>`; the version is the last token.
-    const parts = text.split(/\s+/u);
-    selected = parts[parts.length - 1] ?? text;
+    // codex prints `<binary> <version>` on its first line and may append
+    // warnings; the version is the first semantic version in the output.
+    selected = text;
   } else if (hostId === "claude-code") {
     // claude prints `<version> (<label>)`; the version is the first token.
     selected = text.split(/\s+/u)[0] ?? text;

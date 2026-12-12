@@ -14,19 +14,24 @@
  * any other field — including a generated body — is rejected. No EVD pack,
  * manifest, plan, judge binding or Jev envelope is fabricated.
  *
- * Wire selection is driven by the persisted backend profile, never guessed:
+ * Wire selection is driven by the persisted provider, with the route choosing
+ * the provider envelope:
  *
- *   provider "typesafe"                    -> feedback_json
- *   provider "openrouter", route .../messages
- *                                          -> openrouter_messages (Anthropic wire)
- *   provider "openrouter", route .../chat/completions
- *                                          -> openai_chat_completions
+ *   provider "typesafe"                    -> feedback_json (native protocol)
+ *   provider "openrouter", .../messages    -> openrouter_messages (Anthropic wire)
+ *   provider "openrouter", .../chat/completions -> openai_chat_completions
  *
- * The two OpenRouter wires wrap the same logical JSON in the provider's real
- * request/response envelope; the independent protocol is never posted
- * directly to a chat endpoint. The typed reply is read from
- * `response.content` (Messages) or `choices[0].message.content` (chat) and
- * validated with the same closed schema.
+ * `typesafe` is the profile's own feedback protocol, so it keeps the native
+ * wire even when a legacy bare-origin endpoint persisted the old default route
+ * `/api/v1/messages`. Current builders record a private gateway that actually
+ * speaks a provider envelope as `openrouter`, so route selection never needs
+ * to override `typesafe`.
+ *
+ * The two envelopes wrap the same logical JSON in the provider's real
+ * request/response shape; the independent protocol is never posted directly to
+ * a chat endpoint. The typed reply is read from `response.content` (Messages)
+ * or `choices[0].message.content` (chat) and validated with the same closed
+ * schema.
  *
  * Nothing here discovers endpoints, credentials or models implicitly. The
  * factory returns a typed `blocked` result unless every primitive is supplied
@@ -70,6 +75,21 @@ const DEFAULT_MAX_RESPONSE_BYTES = 256 * 1024;
 const DEFAULT_MAX_OUTPUT_TOKENS = 512;
 const MAX_MODEL_LENGTH = 200;
 const MAX_CREDENTIAL_REF_LENGTH = 512;
+/** 429 retries: one initial call plus at least ten backoff retries. */
+const RATE_LIMIT_MAX_RETRIES = 10;
+const RATE_LIMIT_BASE_DELAY_MS = 250;
+const RATE_LIMIT_MAX_DELAY_MS = 10_000;
+
+function rateLimitDelay(attempt: number): number {
+  return Math.min(
+    RATE_LIMIT_MAX_DELAY_MS,
+    RATE_LIMIT_BASE_DELAY_MS * 2 ** Math.max(0, attempt)
+  );
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 type HostFeedbackWire =
   | "feedback_json"
@@ -215,6 +235,15 @@ function credentialError(): ErrorEnvelope {
   return externalError("E_REVIEW_BACKEND_AUTH", "authorization", "credential_unavailable", false);
 }
 
+function httpAuthError(status: 401 | 403): ErrorEnvelope {
+  return externalError(
+    "E_REVIEW_BACKEND_AUTH",
+    "authorization",
+    status === 401 ? "http_unauthorized" : "http_forbidden",
+    false
+  );
+}
+
 function transportError(retryable: boolean): ErrorEnvelope {
   return externalError("E_REVIEW_BACKEND_UNAVAILABLE", "external", "http_unavailable", retryable);
 }
@@ -224,6 +253,12 @@ function timeoutError(): ErrorEnvelope {
 }
 
 function wireFor(backend: HostFeedbackBackend): HostFeedbackWire | null {
+  // `typesafe` always means the profile's own feedback protocol. Provider
+  // envelopes are selected by route only for `openrouter` profiles, which is
+  // how a private gateway on `/messages` or `/chat/completions` is persisted.
+  // Keeping the provider check first preserves legacy bare-origin profiles
+  // that stored `typesafe` with the old default route `/api/v1/messages`;
+  // switching those to the Anthropic envelope would break them on upgrade.
   if (backend.provider === "typesafe") return "feedback_json";
   if (backend.route.endsWith("/messages")) return "openrouter_messages";
   if (backend.route.endsWith("/chat/completions")) return "openai_chat_completions";
@@ -340,7 +375,10 @@ const SYSTEM_INSTRUCTION = [
   "You classify one user message into a single feedback intent.",
   "Return exactly one JSON object and no Markdown or prose.",
   `The object is {"schema_version":"${FEEDBACK_INTENT_RESPONSE_SCHEMA}","kind":<one candidate kind or null>,"confidence":<number in 0..1>,"target_issue_id":<issue id or null>}.`,
-  "Do not add any other keys, do not rewrite the message, and do not emit commentary."
+  "Do not add any other keys, do not rewrite the message, and do not emit commentary.",
+  // Retrospective phrasing is a clarification of the current request, not a
+  // request to rewrite an earlier requirement.
+  "A retrospective clarification such as \"I always meant this\" is a correction, not a new_goal."
 ].join("\n");
 
 function providerUserContent(protocol: HostFeedbackIntentProtocolRequest): string {
@@ -400,8 +438,42 @@ function textFromMessagesBody(value: unknown): string | null {
   return chunks.length === 0 ? null : chunks.join("\n");
 }
 
-function textFromChatBody(value: unknown): string | null {
-  const response = recordOf(value);
+function isOpenRouterHost(baseUrl: string): boolean {
+  try {
+    const host = new URL(baseUrl).hostname.toLowerCase();
+    return host === "openrouter.ai" || host.endsWith(".openrouter.ai");
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Anthropic-native `/messages` endpoints authenticate with `x-api-key` and
+ * require `anthropic-version`. OpenRouter documents `Authorization: Bearer`;
+ * it also accepts `x-api-key` for API keys, but not for access tokens, so the
+ * OpenRouter host keeps Bearer only and every other `/messages` host gets the
+ * native pair. `/chat/completions` keeps Bearer on every host.
+ */
+function providerHeaders(
+  wire: HostFeedbackWire,
+  backend: HostFeedbackBackend,
+  authorization: string
+): Record<string, string> {
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    accept: "application/json"
+  };
+  if (wire === "openrouter_messages" && !isOpenRouterHost(backend.base_url)) {
+    const key = authorization.replace(/^Bearer\s+/iu, "");
+    headers["x-api-key"] = key;
+    headers["anthropic-version"] = "2023-06-01";
+  } else {
+    headers["authorization"] = authorization;
+  }
+  return headers;
+}
+
+function textFromChatBody(value: unknown): string | null {  const response = recordOf(value);
   if (response === null || !Array.isArray(response["choices"]) || response["choices"].length === 0) {
     return null;
   }
@@ -489,12 +561,6 @@ function staticBlockedReason(
       detail: "The configured wire does not match the persisted provider/route."
     };
   }
-  if (backend.provider === "openrouter" && derived === "feedback_json") {
-    return {
-      reason: "wire_incompatible",
-      detail: "OpenRouter requires a provider wire; the independent protocol is never posted directly."
-    };
-  }
   if (
     positiveLimit(options.timeout_ms, DEFAULT_TIMEOUT_MS) === null ||
     positiveLimit(options.max_input_bytes, DEFAULT_MAX_INPUT_BYTES) === null ||
@@ -576,37 +642,49 @@ export function createHostFeedbackIntentModel(
         return err(credentialError());
       }
 
-      const controller = new AbortController();
+      let response: { status: number; body: Uint8Array } | null = null;
       let timedOut = false;
-      const timer = setTimeout(() => {
-        timedOut = true;
-        controller.abort();
-      }, timeoutMs);
-      let response: { status: number; body: Uint8Array };
-      try {
-        response = await http.request({
-          url,
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            accept: "application/json",
-            authorization: authorization.authorization_header
-          },
-          body,
-          signal: controller.signal
-        });
-      } catch {
-        return err(timedOut ? timeoutError() : transportError(true));
-      } finally {
-        clearTimeout(timer);
+      // 429/rate-limit retries use exponential backoff (at least ten retries).
+      // Each attempt gets its own timeout so backoff does not consume the
+      // request budget.
+      for (let attempt = 0; ; attempt += 1) {
+        const controller = new AbortController();
+        timedOut = false;
+        const timer = setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs);
+        try {
+          response = await http.request({
+            url,
+            method: "POST",
+            headers: providerHeaders(wire, backend, authorization.authorization_header),
+            body,
+            signal: controller.signal
+          });
+        } catch {
+          return err(timedOut ? timeoutError() : transportError(true));
+        } finally {
+          clearTimeout(timer);
+        }
+        if (timedOut) return err(timeoutError());
+        if (response === null) return err(transportError(true));
+        if (response.status !== 429 || attempt >= RATE_LIMIT_MAX_RETRIES) break;
+        await delay(rateLimitDelay(attempt));
       }
-      if (timedOut) return err(timeoutError());
+      if (response === null) return err(transportError(true));
       if (
         !Number.isSafeInteger(response.status) ||
         response.status < 200 ||
         response.status >= 300
       ) {
-        return err(transportError(response.status >= 500));
+        // A rejected credential is an authorization failure, not an outage:
+        // retrying cannot help, and the user has to fix the key.
+        if (response.status === 401 || response.status === 403) {
+          return err(httpAuthError(response.status));
+        }
+        // A final 429 is retryable at the intake layer too.
+        return err(transportError(response.status >= 429));
       }
       const responseBody = response.body;
       if (!(responseBody instanceof Uint8Array)) {
@@ -796,8 +874,10 @@ async function readPersistedFeedbackBinding(
  * It resolves the same unique persisted Jev profile the bootstrap already
  * composes `composeDefaultJevTransport` from, clock-free and without any
  * implicit credential/model discovery. The returned model re-reads the
- * binding before every `classify`; a missing, ambiguous or changed selection
- * returns the typed error with zero credential resolution and zero HTTP.
+ * binding before every `classify`; a changed selection is re-composed from the
+ * new persisted profile (mirroring the guarded transport's hot reload), while
+ * a missing binding or a profile the host has not authorized returns the typed
+ * error with zero credential resolution and zero HTTP.
  *
  * A `typesafe` profile is accepted only when its route is a dedicated
  * feedback endpoint; the EVD `/api/alpha/decisions` route is rejected because
@@ -834,17 +914,41 @@ export async function createPersistedFeedbackIntentModel(
   });
   if (base.status === "blocked") return base;
 
+  // The long-lived `serve` surface re-composes after an authorized persisted
+  // change instead of failing the first classify after `setup jev`. The
+  // composition stays fail-closed: a binding that cannot be re-composed (for
+  // example an endpoint the host has not authorized) reports the same typed
+  // drift error with zero credential resolution and zero HTTP.
+  const recompose = (backend: HostFeedbackBackend): HostFeedbackIntentModelResult =>
+    createHostFeedbackIntentModel({
+      backend,
+      transport: options.transport,
+      ...(options.timeout_ms === undefined ? {} : { timeout_ms: options.timeout_ms }),
+      ...(options.max_input_bytes === undefined ? {} : { max_input_bytes: options.max_input_bytes }),
+      ...(options.max_response_bytes === undefined
+        ? {}
+        : { max_response_bytes: options.max_response_bytes }),
+      ...(options.max_output_tokens === undefined
+        ? {}
+        : { max_output_tokens: options.max_output_tokens })
+    });
+
+  let active = base.model;
+  let activeBinding = initial.binding;
   const model: FeedbackIntentModelPort = {
     async classify(request) {
       const current = await readPersistedFeedbackBinding(options.connection, bindingPort);
       if (current.status === "unresolved") return err(current.error);
       if (
-        current.binding.profile_key !== initial.binding.profile_key ||
-        !sameBackend(current.binding.backend, initial.binding.backend)
+        current.binding.profile_key !== activeBinding.profile_key ||
+        !sameBackend(current.binding.backend, activeBinding.backend)
       ) {
-        return err(driftError(initial.binding, current.binding));
+        const next = recompose(current.binding.backend);
+        if (next.status !== "ready") return err(driftError(activeBinding, current.binding));
+        active = next.model;
+        activeBinding = current.binding;
       }
-      return base.model.classify(request);
+      return active.classify(request);
     }
   };
 

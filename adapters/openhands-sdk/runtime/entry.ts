@@ -6,16 +6,18 @@
  * for a pending delivery and prints the hook-specific JSON.
  */
 
-import { existsSync } from "node:fs";
+import { appendFileSync, existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import type { JsonValue } from "@evoplug/core";
 
 import {
+  deliveryNotifyUser,
   handleHumanConfirmationCall,
   handleRuntimeCall,
   handleSessionConfirmationCall,
+  isGenerationChild,
   loadHostRuntimeConfig,
   startHostRuntime,
   type HostRuntime,
@@ -38,6 +40,10 @@ async function readStdin(): Promise<string> {
 }
 
 async function main(): Promise<void> {
+  if (isGenerationChild()) {
+    process.stdout.write(JSON.stringify({}) + "\n");
+    return;
+  }
   const raw = await readStdin();
   let payload: Record<string, JsonValue> = {};
   try {
@@ -63,6 +69,10 @@ async function main(): Promise<void> {
       registration_hash: loaded.config.registration_hash,
       host_version: loaded.config.host_version ?? process.env["EVOPLUG_HOST_VERSION"] ?? "unknown",
       ephemeral: true,
+      // A one-shot hook process is still a host session, not an evaluator
+      // probe: its deliveries must survive pid rotation within one native
+      // session (DD-HOST-203).
+      session_role: "host_session",
       instance_key: sessionId,
       onCall: (call: RuntimeCall) => {
         pendingCall = pendingCall
@@ -152,6 +162,19 @@ async function main(): Promise<void> {
         completed_at: Date.now()
       }
     });
+    // No SDK UI exists in this one-shot hook. The hint goes to the host's log
+    // file, never to the model-visible `additionalContext`.
+    const notifyUser = deliveryNotifyUser(call);
+    if (notifyUser !== null) {
+      try {
+        appendFileSync(
+          loaded.config.log.path,
+          `${JSON.stringify({ at: Date.now(), delivery_id: call.request.delivery_id, notify_user: notifyUser })}\n`
+        );
+      } catch {
+        // Logging must not fail the delivery.
+      }
+    }
     process.stdout.write(
       JSON.stringify({
         hookSpecificOutput: { hookEventName: eventName, additionalContext: call.content.text }

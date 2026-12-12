@@ -46,7 +46,7 @@ import {
 } from "@evoplug/kernel";
 import type { SqliteConnection } from "@evoplug/storage";
 
-import { loadHostEnvironment, withCredentialEnv } from "./host-environment.js";
+import { loadHostEnvironment, snapshotHostEnvironment, withHostCredentials } from "./host-environment.js";
 
 export { createReviewGenerationPromptBuilder, type ReviewGenerationPromptBuilder } from "@evoplug/kernel";
 
@@ -313,9 +313,12 @@ export function createNativeReviewGeneration(input: {
   const credentialEnv = approved.secret_ref?.startsWith("env:")
     ? approved.secret_ref.slice("env:".length)
     : undefined;
-  const generationEnv = registeredEnv === null || registeredEnv === undefined
-    ? undefined
-    : withCredentialEnv(registeredEnv, credentialEnv, process.env);
+  const generationEnv = withHostCredentials(
+    spec,
+    registeredEnv ?? snapshotHostEnvironment(process.env),
+    credentialEnv,
+    process.env
+  );
 
   const hostContract = (): CapabilityBinding | null => {
     let row = connection.prepare(
@@ -372,7 +375,7 @@ export function createNativeReviewGeneration(input: {
       const executable = resolveGenerationExecutable(
         spec,
         selection.executable,
-        generationEnv ?? process.env
+        generationEnv
       );
       const adapter = entry.create_adapter({
         spec,
@@ -380,7 +383,7 @@ export function createNativeReviewGeneration(input: {
         ...(selection.glue_root === undefined ? {} : { glue_root: selection.glue_root }),
         prompt_builder: promptBuilder,
         ports,
-        ...(generationEnv === undefined ? {} : { env: generationEnv })
+        env: generationEnv
       });
       const nativeCreate = adapter.create.bind(adapter);
       adapter.create = async (request, signal) => {

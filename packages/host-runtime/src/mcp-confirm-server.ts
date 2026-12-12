@@ -188,9 +188,19 @@ function channelSessionId(hostId: HostId, now: number): string {
 
 /**
  * The three independent gates that decide whether the channel may ask at all:
- * attach registered an interactive mode, the host process really is a TUI, and
- * the version is inside the adapter's verified range.
+ * the host process really is a TUI, the version is inside the adapter's
+ * verified range, and the registration mode is interactive **or** the runtime
+ * can see a live TUI. The live signal is the fallback for an attach that
+ * omitted `mode` (and therefore registered the default non-interactive mode)
+ * while the person is in fact sitting in the host's TUI.
  */
+export function effectiveInteractionMode(
+  mode: string,
+  hostInteractive: boolean
+): "interactive" | string {
+  return mode === "interactive" || hostInteractive ? "interactive" : mode;
+}
+
 export function confirmationAskable(input: {
   readonly mode: string;
   readonly host_interactive: boolean;
@@ -198,7 +208,7 @@ export function confirmationAskable(input: {
   readonly supported_range: string;
 }): boolean {
   return (
-    input.mode === "interactive" &&
+    effectiveInteractionMode(input.mode, input.host_interactive) === "interactive" &&
     input.host_interactive &&
     hostVersionInRange(input.host_version, input.supported_range)
   );

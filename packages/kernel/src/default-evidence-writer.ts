@@ -37,7 +37,7 @@ import {
   type EvdStateWritePort,
   type EvdStoredBlob,
 } from "@evoplug/evidence";
-import { BlobStore, STATE_ROW_BATCH_SCHEMA_VERSION, compareUtf8Bytes, createFndStateRowWriter, insertCommitRecord, isErrorEnvelope, mapSqliteFailure, receiptRelativePath, recordFrameDurability, stateRowBatchHash, stateRowBatchMemberHash, storageDetails, storageError, type JournalWriter, type SqlRow, type SqliteConnection, type StateRowBatchMember } from "@evoplug/storage";
+import { BlobStore, STATE_ROW_BATCH_SCHEMA_VERSION, compareUtf8Bytes, createFndStateRowWriter, insertCommitRecord, isErrorEnvelope, journalFramePayloadHash, mapSqliteFailure, receiptRelativePath, recordFrameDurability, stateRowBatchHash, stateRowBatchMemberHash, storageDetails, storageError, type JournalFramePayload, type JournalWriter, type SqlRow, type SqliteConnection, type StateRowBatchMember } from "@evoplug/storage";
 import { isRecord as sharedIsRecord } from "@evoplug/core";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -1671,12 +1671,13 @@ export function createDefaultEvidenceWriter(
         Number(journalState.trusted_prefix_end),
       );
     }
-    const append = deps.writer.append({
+    const payload: JournalFramePayload = {
       schema_version: STATE_ROW_BATCH_SCHEMA_VERSION,
       member_count: members.length,
       batch_hash: batchHash,
       members: members.map((member) => member.member),
-    });
+    };
+    const append = deps.writer.append(payload);
     if (!append.ok) {
       rollback();
       return deps.writer.needsRecovery
@@ -1705,6 +1706,9 @@ export function createDefaultEvidenceWriter(
         member_count: receipt.member_count,
         trusted_prefix_end: receipt.file_offset + receipt.frame_bytes,
         updated_at: recordedAt,
+        frame_offset: receipt.file_offset,
+        frame_bytes: receipt.frame_bytes,
+        frame_payload_hash: journalFramePayloadHash(payload),
       });
       members.forEach((member, ordinal) => {
         const commitSeq = receipt.first_commit_seq + ordinal;

@@ -48,14 +48,21 @@ import {
   homeLayout,
   internalError,
   isTestModeHomeSync,
+  JEV_CREDENTIAL_REF,
   kernelError,
   parseConfigText,
   provisionJevBinding,
   readConfigFile,
   readInitCompleteMarker,
+  readJevSecret,
   writeFileAtomicDurable,
   resolveGenerationEgressPolicy,
+  shouldProbeOnAttach,
   activateStandingEgressPolicy,
+  FEATURE_FLAGS,
+  PRODUCT_DEFAULT_FEATURE_FLAGS,
+  OPTIONAL_FEATURE_FLAGS,
+  isFeatureFlag,
   type AuthorizationGrant,
   type EvoplugConfig,
   type GrantIssueRequest,
@@ -73,13 +80,14 @@ import {
   type SqlRow
 } from "@evoplug/storage";
 import { attachDefaults } from "./host-registry.js";
-import { buildJevInputWithProbe, parseLimitsOptions, validateCredentialEnv } from "./configure-input.js";
+import { runJevSelfCheck } from "./jev-self-check.js";
+import { addJevRouteHint, buildJevInputWithProbe, parseLimitsOptions, validateCredentialEnv } from "./configure-input.js";
 import { readHostVersion } from "./host-version.js";
 import {
   clearHostEnvironment,
   loadHostEnvironment,
   persistHostEnvironment,
-  withCredentialEnv,
+  withHostCredentials,
   type HostEnvironment
 } from "./host-environment.js";
 import {
@@ -300,6 +308,16 @@ async function provisionJev(
     return err(fieldError(label, "jev_provision_schema"));
   }
   const record = parsed as Record<string, unknown>;
+  const expectedProfile = record["expected_profile_version"];
+  const expectedCapability = record["expected_capability_version"];
+  const validExpected = (value: unknown): value is number =>
+    typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+  if (
+    (expectedProfile !== undefined && !validExpected(expectedProfile)) ||
+    (expectedCapability !== undefined && !validExpected(expectedCapability))
+  ) {
+    return err(fieldError(label, "invalid_expected_version"));
+  }
   const profile = record["profile"] as Record<string, unknown>;
   const credentialRef = profile["credential_ref"];
   if (typeof credentialRef !== "string" || credentialRef.length === 0) {
@@ -349,8 +367,8 @@ async function provisionJev(
       profile: profile as never,
       capability: record["capability"] as never,
       now: deps.now(),
-      expected_profile_version: null,
-      expected_capability_version: null,
+      expected_profile_version: validExpected(expectedProfile) ? expectedProfile : null,
+      expected_capability_version: validExpected(expectedCapability) ? expectedCapability : null,
       connection: deps.connection
     });
     if (!provisioning.ok) {
@@ -374,6 +392,120 @@ async function provisionJev(
     if (journal.owned) {
       journal.writer.close();
     }
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Jev provisioning over IPC (`setup jev` while serve owns the lock)   */
+/* ------------------------------------------------------------------ */
+
+export interface JevProvisionExecuteParams {
+  readonly profile: JsonValue;
+  readonly capability: JsonValue;
+  readonly expected_profile_version?: number;
+  readonly expected_capability_version?: number;
+  /**
+   * Provider-metadata evidence from the caller's probe. The key itself never
+   * crosses IPC: the profile carries only `credential_ref`.
+   */
+  readonly evidence_bytes_base64?: string | null;
+  readonly warnings?: readonly string[];
+  /**
+   * The caller supplied the key on stdin and will run the self-check itself
+   * after it writes the file. The server must not fall back to the previous
+   * key file, especially when the profile points at a different endpoint.
+   */
+  readonly skip_self_check?: boolean;
+}
+
+const MAX_JEV_EVIDENCE_BYTES = 4 * 1024 * 1024;
+
+function decodeEvidenceBytes(value: unknown): Result<Uint8Array | null, ErrorEnvelope> {
+  if (value === null || value === undefined) return ok(null);
+  if (typeof value !== "string" || !/^[A-Za-z0-9+/]*={0,2}$/u.test(value)) {
+    return err(fieldError("evidence_bytes_base64", "base64"));
+  }
+  const bytes = Buffer.from(value, "base64");
+  if (bytes.byteLength > MAX_JEV_EVIDENCE_BYTES) {
+    return err(fieldError("evidence_bytes_base64", "too_large"));
+  }
+  return ok(new Uint8Array(bytes));
+}
+
+async function selfCheckCredential(home: string, credentialRef: unknown): Promise<string | null> {
+  if (typeof credentialRef !== "string" || credentialRef.length === 0) return null;
+  if (credentialRef === JEV_CREDENTIAL_REF) {
+    return await readJevSecret(home);
+  }
+  if (credentialRef.startsWith("env:")) {
+    const name = credentialRef.slice("env:".length);
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(name)) return null;
+    const value = process.env[name];
+    return value === undefined || value.length === 0 ? null : value;
+  }
+  return null;
+}
+
+/**
+ * Persists one Jev profile/capability pair through the server's own writer
+ * connection and runs the diagnostic self-check with whatever credential the
+ * server can resolve. `cli.execute` remains the generic command bridge; this
+ * method exists because `setup jev` reads its key from the caller's stdin,
+ * which the server cannot see.
+ */
+export async function executeJevProvision(
+  deps: CliExecuteDeps,
+  params: JevProvisionExecuteParams
+): Promise<Result<JsonValue, ErrorEnvelope>> {
+  try {
+    const evidence = decodeEvidenceBytes(params.evidence_bytes_base64);
+    if (!evidence.ok) return evidence;
+    const warnings = Array.isArray(params.warnings)
+      ? params.warnings.filter((entry): entry is string => typeof entry === "string")
+      : [];
+    const provisioned = await provisionJev(
+      deps,
+      {
+        profile: params.profile,
+        capability: params.capability,
+        ...(params.expected_profile_version === undefined
+          ? {}
+          : { expected_profile_version: params.expected_profile_version }),
+        ...(params.expected_capability_version === undefined
+          ? {}
+          : { expected_capability_version: params.expected_capability_version })
+      },
+      "jev.provision.execute",
+      { evidence_bytes: evidence.value, warnings }
+    );
+    if (!provisioned.ok) return provisioned;
+    const profile = params.profile as Record<string, unknown>;
+    const baseUrl = profile["base_url"];
+    const route = profile["route"];
+    const model = profile["requested_model"];
+    const provider = profile["provider"];
+    let selfCheck: JsonValue;
+    if (params.skip_self_check === true) {
+      selfCheck = toJsonValue({ status: "skipped", reason: "caller_self_check" });
+    } else if (typeof baseUrl !== "string" || typeof route !== "string" || typeof model !== "string") {
+      selfCheck = toJsonValue({ status: "skipped", reason: "profile_incomplete" });
+    } else {
+      selfCheck = await runJevSelfCheck({
+        endpoint: `${baseUrl}${route}`,
+        model,
+        credential: await selfCheckCredential(deps.home, profile["credential_ref"]),
+        ...(provider === "typesafe" ? { wire: "feedback_json" as const } : {})
+      });
+    }
+    return ok(json({
+      ...(provisioned.value as Record<string, JsonValue>),
+      self_check: selfCheck
+    }));
+  } catch {
+    // A malformed persisted shape must not escape the IPC dispatcher as an
+    // unhandled rejection; the caller sees the same field-level refusal the
+    // local bridge produces.
+    return err(fieldError("params", "jev_provision_schema"));
   }
 }
 
@@ -425,6 +557,8 @@ export interface HostAttachExecuteParams {
    * (appendix J.5). Required for attach; detach may omit it.
    */
   readonly host_env?: HostEnvironment;
+  /** One-shot caller opt-out; can only narrow the current configuration. */
+  readonly skip_probe?: boolean;
 }
 
 /**
@@ -455,6 +589,10 @@ async function executeHostAttachUnsafe(
   deps: CliExecuteDeps,
   params: HostAttachExecuteParams
 ): Promise<Result<JsonValue, ErrorEnvelope>> {
+  if (params.skip_probe !== undefined && typeof params.skip_probe !== "boolean") {
+    return err(fieldError("skip_probe", "boolean"));
+  }
+  const skipProbe = params.skip_probe === true;
   const resolutionRaw: JsonValue = params.resolution;
   if (!isRecord(resolutionRaw)) {
     return err(fieldError("resolution", "object_required"));
@@ -495,6 +633,14 @@ async function executeHostAttachUnsafe(
     config_space: params.config_space,
     ...(params.target_id === undefined ? {} : { target_id: params.target_id })
   } as never;
+  let attachConfig: EvoplugConfig | null = null;
+  if (params.command === "attach") {
+    const currentConfig = await readConfigFile(deps.home);
+    if (!currentConfig.ok) {
+      return err(currentConfig.error, currentConfig.status);
+    }
+    attachConfig = currentConfig.value;
+  }
   const result = await (params.command === "attach" ? attachHost : detachHost)({
     connection: deps.connection,
     blobs: deps.blobStore,
@@ -530,11 +676,12 @@ async function executeHostAttachUnsafe(
   })(registrationRequest);
   if (!result.ok) return err(result.error);
   if (params.command === "attach") {
+    if (attachConfig === null) {
+      return err(internalError("kernel.host_attach_config_unavailable"));
+    }
     // Appendix Q.1: the server registers the same subset the caller resolved;
     // memory and instructions require `features: ["managed_blocks"]`.
-    const currentConfig = await readConfigFile(deps.home);
-    const managedBlocks = currentConfig.ok &&
-      currentConfig.value.features?.includes("managed_blocks") === true;
+    const managedBlocks = attachConfig.features?.includes("managed_blocks") === true;
     const registered = registerManagedRoots({
       connection: deps.connection,
       host_id: params.host_id as never,
@@ -562,16 +709,21 @@ async function executeHostAttachUnsafe(
           env: params.host_env,
           now: deps.now()
         });
-    const probe = params.version_supported && hostEnv !== null
-      ? await probeGenerationForHost(deps, {
-          host_id: params.host_id,
-          mode: params.mode,
-          config_space: params.config_space,
-          host_env: hostEnv
-        })
-      : params.version_supported
-        ? toJsonValue({ status: "blocked", reason: "host_env_unregistered" })
-        : null;
+    const probeAllowed = shouldProbeOnAttach(attachConfig, skipProbe);
+    const probe = params.version_supported && probeAllowed
+      ? hostEnv !== null
+        ? await probeGenerationForHost(
+            deps,
+            {
+              host_id: params.host_id,
+              mode: params.mode,
+              config_space: params.config_space,
+              host_env: hostEnv
+            },
+            attachConfig
+          )
+        : toJsonValue({ status: "blocked", reason: "host_env_unregistered" })
+      : null;
     return ok(toJsonValue({
       ...(result.value as unknown as Record<string, JsonValue>),
       managed_roots: registered.value.map((root) => ({
@@ -583,11 +735,21 @@ async function executeHostAttachUnsafe(
       via: "ipc"
     }));
   }
-  const revoked = revokeManagedRootsForHost(deps.connection, params.host_id, deps.now());
-  clearHostEnvironment(deps.home, params.host_id);
+  const detachPartial = params.command === "detach" && result.value.status === "partial";
+  if (!detachPartial) {
+    const revoked = revokeManagedRootsForHost(deps.connection, params.host_id, params.config_space, deps.now());
+    clearHostEnvironment(deps.home, params.host_id);
+    return ok(toJsonValue({
+      ...(result.value as unknown as Record<string, JsonValue>),
+      managed_roots: { revoked },
+      via: "ipc"
+    }));
+  }
+  // Keep the managed roots and host environment when detach was partial: the
+  // remaining registrations and files need them for a retry.
   return ok(toJsonValue({
     ...(result.value as unknown as Record<string, JsonValue>),
-    managed_roots: { revoked },
+    managed_roots: { revoked: 0, skipped: "detach_partial" },
     via: "ipc"
   }));
 }
@@ -622,8 +784,10 @@ async function doctor(deps: CliExecuteDeps, params?: CliExecuteParams): Promise<
   const checks: Array<{ name: string; status: "ok" | "warn" | "fail"; detail: string }> = [];
   const config = await readConfigFile(deps.home);
   checks.push({ name: "config.json", status: config.ok ? "ok" : "fail", detail: config.ok ? "parsed" : config.error.code });
-  checks.push({ name: "kernel", status: "ok", detail: "status.get: ready (via ipc)" });
-  checks.push({ name: "journal", status: "ok", detail: "owned by serve" });
+  // This code runs inside the serving kernel: the IPC hop that delivered the
+  // request is open, and the journal handle is whatever this process owns.
+  checks.push({ name: "kernel", status: "ok", detail: "serving (request reached the kernel over IPC)" });
+  checks.push({ name: "journal", status: "ok", detail: "journal handle owned by this kernel process" });
   return ok(json({
     schema_version: "rsi.cli_doctor/1",
     home: deps.home,
@@ -689,7 +853,17 @@ async function reviewOrSkills(
       if (id === undefined) return err(missing("id"));
       const result = await services.skillResolve({ id });
       if (!result.ok) return err(reviewError(result.error));
-      return ok(json({ ...result.value, via: "ipc" }));
+      const value = result.value as unknown as Record<string, unknown>;
+      return ok(json({
+        ...value,
+        ...(value["status"] === "pending_manual_merge"
+          ? {
+              notice:
+                "本版不落地三方合并：请先执行 evolve skills disable <id>，再手工处理冲突文件。"
+            }
+          : {}),
+        via: "ipc"
+      }));
     }
     default:
       return err(unsupported(`unknown_command:${params.command}`));
@@ -704,19 +878,23 @@ function dependencyCredentialEnv(secret_ref: string | null | undefined): string 
     : undefined;
 }
 
-async function probeGenerationForHost(deps: CliExecuteDeps, host: {
-  readonly host_id: string;
-  readonly mode: string;
-  readonly config_space: string;
-  readonly host_env: Readonly<Record<string, string>>;
-}): Promise<JsonValue | null> {
+async function probeGenerationForHost(
+  deps: CliExecuteDeps,
+  host: {
+    readonly host_id: string;
+    readonly mode: string;
+    readonly config_space: string;
+    readonly host_env: Readonly<Record<string, string>>;
+  },
+  config: EvoplugConfig = deps.config
+): Promise<JsonValue | null> {
   const registry = createPackagedGenerationRegistry();
   const entry = registry.list?.().find((candidate) => candidate.spec.host_id === host.host_id) ?? null;
   if (entry === null) return null;
-  const credentialEnv = deps.config.review_backend.enabled
-    ? dependencyCredentialEnv(deps.config.review_backend.secret_ref)
+  const credentialEnv = config.review_backend.enabled
+    ? dependencyCredentialEnv(config.review_backend.secret_ref)
     : undefined;
-  const probeEnv = withCredentialEnv(host.host_env, credentialEnv, process.env);
+  const probeEnv = withHostCredentials(entry.spec, host.host_env, credentialEnv, process.env);
   const executable = resolveGenerationExecutable(entry.spec, undefined, probeEnv);
   if (executable === null) {
     return toJsonValue({ status: "blocked", reason: "generation_executable_not_found", backend_id: entry.spec.backend_id });
@@ -738,8 +916,8 @@ async function probeGenerationForHost(deps: CliExecuteDeps, host: {
     executable,
     host_version: detected.host_version,
     host_env: probeEnv,
-    ...(deps.config.review_backend.enabled && deps.config.review_backend.pricing !== undefined
-      ? { pricing: deps.config.review_backend.pricing }
+    ...(config.review_backend.enabled && config.review_backend.pricing !== undefined
+      ? { pricing: config.review_backend.pricing }
       : {}),
     now: deps.now
   });
@@ -1217,6 +1395,60 @@ export async function executeCliCommand(
         return await grantListLocal(deps, params);
       case "doctor":
         return await doctor(deps, params);
+      case "features.list": {
+        const current = await readConfigFile(deps.home);
+        if (!current.ok) return err(current.error, current.status);
+        const configured = current.value.features;
+        const enabled = new Set<string>(configured ?? PRODUCT_DEFAULT_FEATURE_FLAGS);
+        const optional = new Set<string>(OPTIONAL_FEATURE_FLAGS);
+        return ok(json({
+          status: "ok",
+          source: configured === undefined ? "product_default" : "config",
+          configured: configured === undefined ? null : [...configured],
+          internal_capabilities: PRODUCT_DEFAULT_FEATURE_FLAGS.map((name) => ({
+            name,
+            enabled: enabled.has(name)
+          })),
+          optional_features: FEATURE_FLAGS
+            .filter((name) => optional.has(name))
+            .map((name) => ({ name, enabled: enabled.has(name) })),
+          via: "ipc"
+        }));
+      }
+      case "features.enable":
+      case "features.disable": {
+        const name = params.positionals[0];
+        if (name === undefined || !isFeatureFlag(name)) {
+          return err(fieldError("feature", "unknown_feature"));
+        }
+        const enabled = params.command === "features.enable";
+        const context = await loadConfigContext(deps);
+        if (!context.ok) return context;
+        const existing = context.value.current.features ?? PRODUCT_DEFAULT_FEATURE_FLAGS;
+        const set = new Set<string>(existing);
+        if (enabled) set.add(name);
+        else set.delete(name);
+        if (set.size === existing.length && existing.every((flag) => set.has(flag))) {
+          return ok(json({ status: "no_op", feature: name, enabled, via: "ipc" }));
+        }
+        const nextFlags = [
+          ...FEATURE_FLAGS.filter((flag) => set.has(flag)),
+          ...existing.filter((flag) => !isFeatureFlag(flag) && set.has(flag))
+        ];
+        const next = parseConfigText(canonicalConfigJson({
+          ...context.value.current,
+          features: nextFlags
+        }));
+        if (!next.ok) return err(next.error, next.status);
+        const committed = await commitConfig(deps, context.value.current, next.value, context.value.marker);
+        if (!committed.ok) return committed;
+        return ok(json({
+          ...(committed.value as Record<string, unknown>),
+          feature: name,
+          enabled,
+          via: "ipc"
+        }));
+      }
       case "configure.show": {
         const current = await readConfigFile(deps.home);
         if (!current.ok) return err(current.error, current.status);
@@ -1226,8 +1458,12 @@ export async function executeCliCommand(
         const host = option(params, "host");
         if (host === null) return err(missing("host"));
         if (attachDefaults(host) === null) return err(fieldError("--host", "unknown_host"));
-        const credentialEnv = validateCredentialEnv(option(params, "credential-env"));
-        if (!credentialEnv.ok) return err(credentialEnv.error);
+        const credentialEnv = option(params, "credential-env");
+        const validatedCredential = credentialEnv === null
+          ? null
+          : validateCredentialEnv(credentialEnv);
+        if (validatedCredential !== null && !validatedCredential.ok) return err(validatedCredential.error);
+        const credentialEnvValue = validatedCredential === null ? null : validatedCredential.value;
         const context = await loadConfigContext(deps);
         if (!context.ok) return context;
         const model = option(params, "model");
@@ -1252,7 +1488,7 @@ export async function executeCliCommand(
           review_backend: {
             enabled: true,
             backend_id: host,
-            secret_ref: `env:${credentialEnv.value}`,
+            secret_ref: credentialEnvValue === null ? null : `env:${credentialEnvValue}`,
             ...(model === null ? {} : { model })
           }
         }));
@@ -1285,6 +1521,10 @@ export async function executeCliCommand(
           option(params, "question-max-tokens")
         );
         if (!limits.ok) return err(limits.error);
+        const wireRaw = option(params, "wire");
+        if (wireRaw !== null && wireRaw !== "feedback_json") {
+          return err(fieldError("--wire", "feedback_json_only"));
+        }
         const credential = process.env[credentialEnv.value];
         const input = await buildJevInputWithProbe({
           endpoint: option(params, "endpoint"),
@@ -1292,10 +1532,11 @@ export async function executeCliCommand(
           credentialEnv: credentialEnv.value,
           limits: limits.value,
           skip_probe: flag(params, "skip-probe"),
+          ...(wireRaw === null ? {} : { wire: "feedback_json" as const }),
           ...(credential === undefined ? {} : { credential })
         });
-        if (!input.ok) return err(input.error);
-        return provisionJev(
+        if (!input.ok) return err(addJevRouteHint(input.error));
+        const provisioned = await provisionJev(
           deps,
           { profile: input.value.profile, capability: input.value.capability },
           "configure jev",
@@ -1304,6 +1545,21 @@ export async function executeCliCommand(
             warnings: input.value.warnings
           }
         );
+        if (!provisioned.ok) return provisioned;
+        // Same diagnostic as `jev.provision.execute`: the block above is a
+        // write, and a profile whose transport cannot answer would otherwise
+        // look verified to the caller.
+        const profile = input.value.profile;
+        const selfCheck = await runJevSelfCheck({
+          endpoint: `${profile.base_url}${profile.route}`,
+          model: profile.requested_model,
+          credential: await selfCheckCredential(deps.home, profile.credential_ref),
+          ...(profile.provider === "typesafe" ? { wire: "feedback_json" as const } : {})
+        });
+        return ok(json({
+          ...(provisioned.value as Record<string, JsonValue>),
+          self_check: selfCheck
+        }));
       }
       case "configure": {
         const jevInput = option(params, "jev-input");
@@ -1318,7 +1574,16 @@ export async function executeCliCommand(
         }
         const inputPath = option(params, "input");
         const credential = option(params, "credential-stdin");
-        if (inputPath === null && credential === null) return err(missing("input"));
+        if (inputPath === null && credential === null) {
+          // `configure --show` is a read: it returns the persisted configuration
+          // on the same route as the local fallback instead of demanding input.
+          if (flag(params, "show")) {
+            const context = await loadConfigContext(deps);
+            if (!context.ok) return context;
+            return ok(json({ ...context.value.current, via: "ipc" }));
+          }
+          return err(missing("input"));
+        }
         const context = await loadConfigContext(deps);
         if (!context.ok) return context;
         let next = context.value.current;

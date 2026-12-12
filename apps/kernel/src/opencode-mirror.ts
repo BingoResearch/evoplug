@@ -1,7 +1,8 @@
 /**
  * OpenCode 2.2+ discovery compatibility (closed-loop design appendix A).
  *
- * OpenCode watches both `<config>/opencode/plugin` and `<config>/opencode/plugins`.
+ * OpenCode watches both `<config>/plugin` and `<config>/plugins`, where `<config>`
+ * is either `OPENCODE_CONFIG_DIR` or the standard `XDG_CONFIG_HOME/opencode`.
  * Attach installs the verified artifact once through the registry (the runtime
  * binding, registration hash and manifest all describe one directory), then
  * mirrors that directory to the sibling name. Detach removes only the mirror;
@@ -13,16 +14,21 @@ import { join } from "node:path";
 
 /**
  * Appendix H.1: this path comes from the attach caller's environment snapshot,
- * never from the long-lived kernel process. A missing HOME/XDG_CONFIG_HOME
- * yields `null` instead of falling back to the kernel's own home.
+ * never from the long-lived kernel process. OpenCode's explicit config root
+ * takes precedence over XDG and HOME defaults. The returned path is the full
+ * OpenCode config directory, so callers append `plugin`, `plugins` or `tui.json`
+ * directly. A missing root yields `null` instead of falling back to the kernel's
+ * own home.
  */
 export function openCodeConfigRoot(
   env: Readonly<Record<string, string | undefined>>
 ): string | null {
+  const explicit = env["OPENCODE_CONFIG_DIR"];
+  if (explicit !== undefined && explicit.length > 0) return explicit;
   const xdg = env["XDG_CONFIG_HOME"];
-  if (xdg !== undefined && xdg.length > 0) return xdg;
+  if (xdg !== undefined && xdg.length > 0) return join(xdg, "opencode");
   const home = env["HOME"];
-  return home !== undefined && home.length > 0 ? join(home, ".config") : null;
+  return home !== undefined && home.length > 0 ? join(home, ".config", "opencode") : null;
 }
 
 function pluginPair(
@@ -33,8 +39,8 @@ function pluginPair(
     const root = openCodeConfigRoot(env);
     if (root === null) return null;
     return {
-      primary: join(root, "opencode", "plugin"),
-      mirror: join(root, "opencode", "plugins")
+      primary: join(root, "plugin"),
+      mirror: join(root, "plugins")
     };
   }
   if (configSpace === "project") {

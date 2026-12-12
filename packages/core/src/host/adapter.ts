@@ -156,8 +156,10 @@ export function validateAdapterDescriptor(value: unknown): Result<AdapterDescrip
     targetIds.add(target["target_id"]);
     declaredSpaces.add(target["config_space"]);
     const markerId = target["marker_id"];
-    const isManagedBlock = target["scope"] === "managed" && target["kind"] === "hook_config";
-    if ((markerId === null) === isManagedBlock) {
+    // A marker names a managed write block, not a policy layer. Only a hook
+    // config target can carry one; the user/ project/ managed scope is
+    // recorded separately and does not decide whether the block exists.
+    if (markerId !== null && target["kind"] !== "hook_config") {
       return err(descriptorError("registration_targets.marker_id", "managed_block_only"));
     }
     parsedTargets.push({

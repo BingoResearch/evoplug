@@ -18,6 +18,7 @@
  */
 
 import { canonicalHash, compareUtf8, type Hash } from "@evoplug/core";
+import { toolCwdMember, toolExitCodeMember } from "@evoplug/adapter-kit";
 
 import { adapterErr, adapterOk } from "./contract.js";
 import type {
@@ -300,7 +301,8 @@ function toolCallParts(raw: RawHostEvent, view: OpenhandsPayloadView): AdapterRe
       tool_call_id: callId,
       ...(parent === undefined ? {} : { parent_tool_call_id: parent }),
       tool_name: toolName,
-      arguments_ref: valueMemberRef(view, ["arguments", "args", "input", "tool_input"])
+      arguments_ref: valueMemberRef(view, ["arguments", "args", "input", "tool_input"]),
+      cwd: toolCwdMember(view.record)
     },
     originHint: "host_auto",
     rejections: [],
@@ -322,7 +324,8 @@ function toolResultParts(raw: RawHostEvent, view: OpenhandsPayloadView): Adapter
       kind: "tool.result",
       tool_call_id: callId,
       status: toolResultStatus(view),
-      text_ref: textMemberRef(view, ["text", "result", "output", "content"])
+      text_ref: textMemberRef(view, ["text", "result", "output", "content"]),
+      exit_code: toolExitCodeMember(view.record)
     },
     originHint: "host_auto",
     rejections: [],

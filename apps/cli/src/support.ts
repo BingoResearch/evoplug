@@ -11,6 +11,8 @@ import { readFile, } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { type ErrorEnvelope, type GrantObjectType, type Hash, type HostId, type Id, type IdPrefix, type Result, type SourceRef } from "@evoplug/core";
+import { PRODUCT_VERSION } from "@evoplug/core";
+export { PRODUCT_VERSION };
 import { isHash, isId, isSourceRef, makeErrorEnvelope } from "@evoplug/core";
 import { isValidIdempotencyKey } from "@evoplug/ipc";
 import { cliFieldError } from "./errors.js";
@@ -20,7 +22,7 @@ function isRecord(value: unknown): value is { readonly [key: string]: unknown } 
   return sharedIsRecord(value);
 }
 
-export const PRODUCT_VERSION = "0.1.0-alpha.1";export const EVOPLUG_HOME_ENV = "EVOPLUG_HOME";
+export const EVOPLUG_HOME_ENV = "EVOPLUG_HOME";
 export const DEFAULT_HOME_DIR_NAME = ".evoplug";
 export const INIT_COMPLETE_FILE_NAME = "init.complete.json";
 export const CONFIG_FILE_NAME = "config.json";

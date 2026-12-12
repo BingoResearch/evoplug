@@ -466,11 +466,14 @@ export function createOutboxWorker(deps: OutboxWorkerDeps): OutboxWorker {
 
   const CLAIM_SQL = `UPDATE outbox
 SET state='leased', lease_owner=:owner, lease_token=:token,
-    lease_expires_at=:now+:lease_ms, attempts=attempts+1, updated_at=:now
+    lease_expires_at=:now+:lease_ms,
+    attempts=CASE WHEN last_error_code='host_session_wait' THEN attempts ELSE attempts+1 END,
+    updated_at=:now
 WHERE outbox_id = (
   SELECT outbox_id FROM outbox
   WHERE state='pending' AND next_attempt_at <= :now
-    AND (attempts < max_attempts OR effect_kind = 'delivery.expire')
+    AND (attempts < max_attempts OR effect_kind = 'delivery.expire'
+         OR last_error_code = 'host_session_wait')
     AND effect_kind IN ('delivery.dispatch','delivery.expire')
   ORDER BY priority DESC, next_attempt_at ASC, outbox_id ASC LIMIT 1
 ) AND state='pending'
@@ -495,7 +498,8 @@ RETURNING outbox_id`;
                 lease_expires_at=NULL, last_error_code='attempts_exhausted',
                 updated_at=:now
           WHERE state='pending' AND attempts >= max_attempts
-            AND effect_kind = 'delivery.dispatch'`
+            AND effect_kind = 'delivery.dispatch'
+            AND (last_error_code IS NULL OR last_error_code <> 'host_session_wait')`
       ).run({ now: now() });
       return null;
     });
@@ -861,6 +865,11 @@ RETURNING outbox_id`;
       return fail(internalError("kernel.outbox_attempt_not_found"));
     }
     if (stored.state !== "started") {
+      // A host-session wait reuses the same attempt number so the counter
+      // never grows; the previous attempt row is already `retryable_failed`.
+      if (row.last_error_code === "host_session_wait" && stored.state === "retryable_failed") {
+        return ok(stored);
+      }
       return fail(internalError("kernel.outbox_attempt_conflict"));
     }
     return ok(stored);
@@ -1405,6 +1414,31 @@ RETURNING outbox_id`;
     if (!result.ok) {
       const errorCode = result.error.code;
       if (errorCode === "E_CAPABILITY" && result.error.retryable) {
+        // A missing ready host session is a recoverable wait, not a failed
+        // dispatch. One-shot hook hosts (Claude Code, Codex, OpenHands) need a
+        // few seconds to register their per-hook process; consuming an attempt
+        // here made a delivery expire before it could ever be rendered. Keep
+        // the attempt count and retry until the delivery's own expiry.
+        if (result.error.capability === "online_delivery") {
+          if (!(await finishAttempt(attempt, "retryable_failed", errorCode))) {
+            return finishResult(row, "fenced", internalError("kernel.outbox_attempt_finish_failed"));
+          }
+          const attempts = Number(row.attempts);
+          // The first refusal may be a real race with host startup and keeps
+          // the normal attempt count. From the second attempt on, the row is a
+          // wait: later leases do not increment `attempts`, so it stays alive
+          // until the delivery's own expiry.
+          const waiting = attempts >= 2;
+          const retried = await transitionOutbox(row, token, {
+            state: "pending",
+            attempts,
+            next_attempt_at: now() + outboxBackoffMs(waiting ? 1 : attempts),
+            reconcile_required: 0,
+            error_code: waiting ? "host_session_wait" : errorCode,
+            result_ref: null
+          });
+          return finishResult(row, retried ? "retry" : "fenced");
+        }
         if (Number(row.attempts) >= Number(row.max_attempts)) {
           return markFailed(row, token, attempt, errorCode);
         }

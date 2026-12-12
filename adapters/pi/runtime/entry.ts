@@ -15,17 +15,29 @@ import { fileURLToPath } from "node:url";
 import {
   loadHostRuntimeConfig,
   claimRuntimeLoad,
+  detectInteractiveHostSession,
+  isGenerationChild,
+  deliveryNotifyUser,
   handleHumanConfirmationCall,
   handleRuntimeCall,
   handleSessionConfirmationCall,
   nativeChooserFromHostContext,
   nativeReasonAskerFromHostContext,
   nativeConfirmerFromUiContext,
+  runEvoplugCommand,
   startHostRuntime,
   type HostRuntime,
   type HostRuntimeSubmitOutcome,
   type RuntimeCall
 } from "@evoplug/host-runtime";
+
+/**
+ * Wall-clock window for retrying a transient `E_IO` runtime start. A fixed
+ * attempt count multiplied by the kernel launch budget (2 s) stretched this to
+ * minutes when the configured launch argv exits immediately.
+ */
+const START_RETRY_WINDOW_MS = 10_000;
+const START_RETRY_INTERVAL_MS = 250;
 
 function artifactPaths(metaUrl: string): { root: string; config: string } {
   const here = dirname(fileURLToPath(metaUrl));
@@ -146,6 +158,7 @@ function jsonPayload(value: unknown): unknown {
 }
 
 export default async function evoplugPiRuntime(pi: any): Promise<void> {
+  if (isGenerationChild()) return;
   const paths = artifactPaths(import.meta.url);
   const root = paths.root;
   const releaseLoad = claimRuntimeLoad(paths.config);
@@ -155,7 +168,43 @@ export default async function evoplugPiRuntime(pi: any): Promise<void> {
     return;
   }
   const loaded = await loadHostRuntimeConfig(paths.config);
-  if (!loaded.ok) { releaseLoad(); process.stderr.write(`evoplug runtime: config ${JSON.stringify(loaded.issue)}\n`); return; }
+  if (!loaded.ok) {
+    if (typeof pi.registerCommand === "function") {
+      pi.registerCommand("evoplug", {
+        description: "EvoPlug runtime config is unavailable",
+        handler: async (_args: string, ctx: any): Promise<void> => {
+          ctx?.ui?.notify?.("EvoPlug: 运行时配置不可用，请重新运行 bin/evolve setup。", "error");
+        }
+      });
+    }
+    releaseLoad();
+    process.stderr.write(`evoplug runtime: config ${JSON.stringify(loaded.issue)}\n`);
+    return;
+  }
+
+  /**
+   * `/evoplug` is a native host command: its key input never becomes a model
+   * message. The shared handler prints read-only status and provisions Jev
+   * with the key on the child's stdin.
+   */
+  if (typeof pi.registerCommand === "function") {
+    pi.registerCommand("evoplug", {
+      description: "EvoPlug: pending candidates, ask, Jev setup",
+      handler: async (args: string, ctx: any): Promise<void> => {
+        if (ctx === null || ctx === undefined || typeof ctx.ui?.input !== "function") {
+          return;
+        }
+        await runEvoplugCommand(args, {
+          config: loaded.config,
+          ui: {
+            input: (title: string, placeholder?: string) => ctx.ui.input(title, placeholder),
+            notify: (message: string, type?: "info" | "warning" | "error") =>
+              ctx.ui.notify(message, type)
+          }
+        });
+      }
+    });
+  }
 
   let runtime: HostRuntime | null = null;
   /**
@@ -235,6 +284,9 @@ export default async function evoplugPiRuntime(pi: any): Promise<void> {
       artifact_root: root,
       registration_hash: loaded.config.registration_hash,
       host_version: loaded.config.host_version ?? process.env["EVOPLUG_HOST_VERSION"] ?? "unknown",
+      // The factory runs before the first hook context; the process-level TUI
+      // signal is the equivalent `hasUI` for the ready gate.
+      interactive: detectInteractiveHostSession("pi"),
       ephemeral: false,
       onCall,
       onError: (error: { code?: unknown; message?: unknown }) => {
@@ -253,17 +305,18 @@ export default async function evoplugPiRuntime(pi: any): Promise<void> {
   let started = await startHostRuntime(startOptions);
   // A freshly started `serve` (or a session whose previous process just
   // exited) can refuse the first connection with `E_IO` for a few seconds.
-  // Keep the retry window short enough that a short interactive session still
-  // gets its first poll: a 30 s window used to outlive the whole session.
-  for (let attempt = 0; attempt < 40 && !started.ok && started.error.code === "E_IO"; attempt += 1) {
+  // Bound the retry window by wall clock, not by an attempt count: each
+  // attempt pays the kernel launch budget, so a launch argv that always fails
+  // would otherwise keep the host's first hook blocked for minutes.
+  const retryDeadline = Date.now() + START_RETRY_WINDOW_MS;
+  for (let attempt = 0; !started.ok && started.error.code === "E_IO" && Date.now() < retryDeadline; attempt += 1) {
     if (process.env["EVOPLUG_DEBUG_IPC"] === "1" && attempt === 0) {
       process.stderr.write("evoplug runtime: start_retry code=E_IO\n");
     }
-    await new Promise((resolve) => setTimeout(resolve, 250));
+    await new Promise((resolve) => setTimeout(resolve, START_RETRY_INTERVAL_MS));
     started = await startHostRuntime(startOptions);
   }
   if (!started.ok) {
-    releaseLoad();
     if (process.env["EVOPLUG_DEBUG_IPC"] === "1") {
       try {
         appendFileSync(
@@ -275,9 +328,30 @@ export default async function evoplugPiRuntime(pi: any): Promise<void> {
       }
     }
     process.stderr.write(`evoplug runtime: start ${JSON.stringify(started.error)} ${JSON.stringify(started.issues)}\n`);
-    return;
+    // Keep the hooks installed. A failed kernel launch must not take the host
+    // down; `retryStart` tries again from a later hook.
+  } else {
+    runtime = started.runtime;
   }
-  runtime = started.runtime;
+  /**
+   * Retry a failed start at most once per five seconds. One-shot hosts get this
+   * for free (every hook is a new process); a long-lived host needs the retry
+   * here, and the kernel launch lock keeps concurrent host windows from
+   * stampeding.
+   */
+  let lastStartAttempt = Date.now();
+  let startInFlight: Promise<void> | null = null;
+  const retryStart = (): void => {
+    if (runtime !== null || startInFlight !== null) return;
+    const now = Date.now();
+    if (now - lastStartAttempt < 5_000) return;
+    lastStartAttempt = now;
+    startInFlight = startHostRuntime(startOptions).then((outcome) => {
+      if (outcome.ok) runtime = outcome.runtime;
+    }).catch(() => undefined).finally(() => {
+      startInFlight = null;
+    });
+  };
 
   const inflight = new Set<Promise<void>>();
   /**
@@ -418,6 +492,10 @@ export default async function evoplugPiRuntime(pi: any): Promise<void> {
     payload: unknown,
     ctx: unknown
   ): Promise<HostRuntimeSubmitOutcome | null> => {
+    if (runtime === null) {
+      retryStart();
+      return Promise.resolve(null);
+    }
     const sessionId = nativeSessionId(event, ctx);
     const receivedAt = Date.now();
     if (process.env["EVOPLUG_DEBUG_IPC"] === "1" && hostEvent === "session_start") {
@@ -572,6 +650,19 @@ export default async function evoplugPiRuntime(pi: any): Promise<void> {
         completed_at: Date.now()
       }
     });
+    // `prompt_reminder`: the hint is host UI only, never part of the injected
+    // message. `ctx.ui.notify` is the host's native, non-model surface.
+    const notifyUser = deliveryNotifyUser(call);
+    if (notifyUser !== null) {
+      try {
+        (ctx as { ui?: { notify?: (message: string, type?: string) => void } } | null)?.ui?.notify?.(
+          notifyUser,
+          "info"
+        );
+      } catch {
+        // A host without a notification surface still gets the delivery.
+      }
+    }
     return { message: { customType: "evoplug", content: call.content.text, display: false } };
   });
 }

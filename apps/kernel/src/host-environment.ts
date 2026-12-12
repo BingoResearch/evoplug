@@ -16,6 +16,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, wri
 import { join } from "node:path";
 
 import { canonicalJsonText, type JsonValue } from "@evoplug/core";
+import { generationCredentialEnvVars } from "@evoplug/kernel";
 import { mergeGenerationConfig } from "@evoplug/adapter-opencode";
 
 export type HostEnvironment = Readonly<Record<string, string | undefined>>;
@@ -64,7 +65,12 @@ export const HOST_ENV_KEYS: readonly string[] = Object.freeze([
   // evoplug-generation`) with this registered environment and never through
   // the generation adapter that adds the inline agent definition. Registering
   // the merged inline config here lets the probe resolve the agent.
-  "OPENCODE_CONFIG_CONTENT"
+  "OPENCODE_CONFIG_CONTENT",
+  // OpenCode supports an explicit config root and models path that override
+  // the XDG defaults. They are host-owned path inputs, so they must travel
+  // with the attach snapshot just like HOME/XDG paths.
+  "OPENCODE_CONFIG_DIR",
+  "OPENCODE_MODELS_PATH"
 ]);
 
 /** Deterministic, secret-free snapshot of one caller environment. */
@@ -172,6 +178,39 @@ export function withCredentialEnv(
   const merged: Record<string, string> = {};
   for (const [key, value] of Object.entries(env)) {
     if (typeof value === "string") merged[key] = value;
+  }
+  if (credential_env !== undefined && credential_env.length > 0) {
+    const secret = source[credential_env];
+    if (typeof secret === "string" && secret.length > 0) merged[credential_env] = secret;
+  }
+  return merged;
+}
+
+/**
+ * Builds the generation child environment: the attach-time snapshot plus the
+ * adapter-declared provider key names present in the invoking process.
+ *
+ * The whitelist is adapter data (`generation-spec.ts`), never a kernel host
+ * branch. `credential_env` remains for a user who explicitly configured one
+ * variable; it is retained even when it is not in the whitelist so existing
+ * homes keep working.
+ */
+export function withHostCredentials(
+  spec: object,
+  env: HostEnvironment,
+  credential_env: string | undefined,
+  source: Readonly<Record<string, string | undefined>>
+): Record<string, string> {
+  const merged: Record<string, string> = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (typeof value === "string") merged[key] = value;
+  }
+  // Every generation child carries this marker so a host runtime entry can
+  // skip loading evoplug and cannot recursively trigger its own hooks.
+  merged["EVOPLUG_GENERATION_CHILD"] = "1";
+  for (const name of generationCredentialEnvVars(spec)) {
+    const value = source[name];
+    if (typeof value === "string" && value.length > 0) merged[name] = value;
   }
   if (credential_env !== undefined && credential_env.length > 0) {
     const secret = source[credential_env];

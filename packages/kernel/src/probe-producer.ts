@@ -118,6 +118,26 @@ const DEFAULT_PROBE_CAPABILITIES: readonly CapabilityName[] = Object.freeze([
   "association"
 ]);
 
+/**
+ * Capabilities the kernel observes from the runtime session itself rather than
+ * from an adapter-declared write surface. `stable_boundary` is the review gate
+ * and every host runtime reports `session_id`; an adapter descriptor that omits
+ * it (Pi and Step Code do) must not keep automatic review permanently at
+ * `capability_unknown`.
+ */
+const HOST_OBSERVED_CAPABILITIES: ReadonlySet<CapabilityName> = new Set([
+  "stable_boundary"
+]);
+
+function requestedProbeCapabilities(
+  declared: ReadonlySet<CapabilityName>,
+  configured: readonly CapabilityName[]
+): CapabilityName[] {
+  return configured.filter(
+    (name) => declared.has(name) || HOST_OBSERVED_CAPABILITIES.has(name)
+  );
+}
+
 /** Fills defaults without ever turning the feature on implicitly. */
 function resolveProbeFeatureOptions(
   partial: Partial<ProbeFeatureOptions> | undefined
@@ -565,6 +585,8 @@ interface CommittedReceiptEvent {
   readonly watermark: number;
   readonly content_ref: SourceRef | null;
   readonly content_hash: Hash | null;
+  /** Native event id that participated in `event_key`; null when absent. */
+  readonly native_event_id: string | null;
 }
 
 interface DerivedReceiptBinding {
@@ -587,7 +609,7 @@ function readCommittedReceiptEvent(
     .prepare<SqlRow>(
       `SELECT event_id, event_key, event_type, commit_seq, host_id, config_space,
               session_id, input_id, occurred_at, received_at, source_seq, watermark,
-              content_ref, content_hash
+              content_ref, content_hash, native_event_id
          FROM event_log
         WHERE event_key = :event_key
         LIMIT 1`
@@ -615,7 +637,8 @@ function readCommittedReceiptEvent(
     !Number.isSafeInteger(watermark) ||
     watermark <= 0 ||
     !(row["input_id"] === null || typeof row["input_id"] === "string") ||
-    !(row["source_seq"] === null || (typeof row["source_seq"] === "number" && Number.isSafeInteger(row["source_seq"])))
+    !(row["source_seq"] === null || (typeof row["source_seq"] === "number" && Number.isSafeInteger(row["source_seq"]))) ||
+    !(row["native_event_id"] === null || typeof row["native_event_id"] === "string")
   ) {
     return null;
   }
@@ -643,7 +666,8 @@ function readCommittedReceiptEvent(
     source_seq: row["source_seq"] as number | null,
     watermark,
     content_ref: rawRef === null ? null : (rawRef as SourceRef),
-    content_hash: rawHash === null ? null : (rawHash as Hash)
+    content_hash: rawHash === null ? null : (rawHash as Hash),
+    native_event_id: row["native_event_id"] as string | null
   };
 }
 
@@ -825,7 +849,7 @@ function deriveCommittedReceiptBinding(
     native_kind: contract.native_kind,
     host_event: input.hook_event,
     native_message_id: nativeMessageId,
-    native_event_id: null,
+    native_event_id: event.native_event_id,
     source_seq: event.source_seq,
     occurred_at: event.occurred_at
   });
@@ -849,6 +873,7 @@ function deriveCommittedReceiptBinding(
     host_event: input.hook_event,
     native_session_id: nativeSessionId,
     ...(nativeMessageId === null ? {} : { native_message_id: nativeMessageId }),
+    ...(event.native_event_id === null ? {} : { native_event_id: event.native_event_id }),
     stream_id: streamId as Hash,
     ...(event.source_seq === null ? {} : { source_seq: event.source_seq }),
     receipt_seq: event.watermark,
@@ -1348,7 +1373,7 @@ export function createRuntimeProbeProducer(
     const scheduled: ("probe" | "check_load")[] = [];
 
     const declared = new Set(snapshot.descriptor.declared_capabilities);
-    const probeCapabilities = options.capabilities.filter((name) => declared.has(name));
+    const probeCapabilities = requestedProbeCapabilities(declared, options.capabilities);
     const checkLoadWanted = options.check_load && shouldSchedule("check_load", registration);
     // `host_runtime.poll` claims the oldest pending call. Some native hosts
     // (pi, oh-my-pi, step-code) poll exactly once per run, so a check_load row
@@ -1556,7 +1581,7 @@ export function createRuntimeProbeProducer(
       return err(internalFailure("runtime_probe.binding_scope"));
     }
     const declared = new Set(snapshot.descriptor.declared_capabilities);
-    const capabilities = options.capabilities.filter((name) => declared.has(name));
+    const capabilities = requestedProbeCapabilities(declared, options.capabilities);
     if (capabilities.length === 0) {
       return ok(null);
     }
@@ -1885,7 +1910,7 @@ export function createRuntimeProbeProducer(
     const nonceEchoed =
       payload !== null && payload.nonce === probeId && payload.echo !== "none";
     const declared = new Set(snapshot.descriptor.declared_capabilities);
-    const requested = options.capabilities.filter((name) => declared.has(name));
+    const requested = requestedProbeCapabilities(declared, options.capabilities);
     if (requested.length === 0) {
       return ok({ status: "skipped", rule: "no_requested_capability", applied_capabilities: [] });
     }

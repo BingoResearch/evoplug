@@ -51,6 +51,8 @@ export const CODEX_CONFIG_SPACES: readonly ConfigSpace[] = Object.freeze([
  * enabled and trusted/bypass handlers execute. `refresh_hooks` reloads hooks,
  * while session-static model and instruction state needs a new session, so
  * every target declares `load_boundary="reload"` for the hook artifact.
+ * Codex has no verified third-party command registration carrier, so no
+ * command target is declared here.
  * The untrusted project layer is declared but cannot take effect, so its
  * boundary stays `unknown`.
  */
@@ -64,10 +66,25 @@ export const CODEX_REGISTRATION_TARGETS: readonly RegistrationTarget[] = Object.
     marker_id: null
   }),
   /**
+   * User-config MCP confirmation server (closure design §5.1, appendix K.2).
+   *
+   * Codex reads `[mcp_servers.*]` from `$CODEX_HOME/config.toml` in every
+   * session. The target writes one TOML comment-delimited managed block, which
+   * is the only carrier that loads without `-p evoplug-confirm`.
+   */
+  Object.freeze({
+    target_id: "codex.mcp.confirm_config",
+    config_space: "user",
+    scope: "user",
+    kind: "hook_config",
+    load_boundary: "new_session",
+    marker_id: "codex/mcp-confirm"
+  }),
+  /**
    * Profile-layered stdio MCP confirmation server (closure design §5.1,
-   * appendix K.2). Codex has no managed-block form for `config.toml`, so the
-   * channel lives in an evoplug-owned profile file and is loaded with
-   * `codex -p evoplug-confirm`.
+   * appendix K.2). Kept for `codex -p evoplug-confirm` and for a custom
+   * CODEX_HOME that moves after attach: the runtime rewrites the profile with
+   * its own absolute node/entry paths on the next hook run.
    */
   Object.freeze({
     target_id: "codex.mcp.confirm_profile",

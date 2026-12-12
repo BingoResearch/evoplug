@@ -15,7 +15,7 @@
     "journal_frame_version": { "type": "integer", "minimum": 1 },
     "runtime": { "$ref": "#/$defs/RuntimeDescription" },
     "read_only": { "type": "boolean" },
-    "feature_flags": { "type": "array", "items": { "enum": ["runtime_probe", "fresh_home_admission", "dispatch_short_circuit", "evidence_supplement", "delivery_ttl", "feedback_ledger", "experience_retrieval", "rollback_resolution", "cli_generation", "config_autotune", "active_replay", "semantic_judge", "managed_blocks"] } },
+    "feature_flags": { "type": "array", "items": { "enum": ["runtime_probe", "fresh_home_admission", "dispatch_short_circuit", "evidence_supplement", "delivery_ttl", "feedback_ledger", "experience_retrieval", "rollback_resolution", "cli_generation", "config_autotune", "active_replay", "semantic_judge", "managed_blocks", "prompt_reminder"] } },
     "policy_version": { "type": "string", "minLength": 1, "maxLength": 128 },
     "policy_hash": { "$ref": "#/$defs/Hash" }
   },
@@ -50,7 +50,7 @@
         "capabilities": { "type": "array", "items": { "$ref": "#/$defs/CapabilityStatusEntry" } },
         "recovery": { "$ref": "#/$defs/RecoveryStatus" },
         "pending_candidates": { "type": "integer", "minimum": 0 },
-        "feature_flags": { "type": "array", "items": { "enum": ["runtime_probe", "fresh_home_admission", "dispatch_short_circuit", "evidence_supplement", "delivery_ttl", "feedback_ledger", "experience_retrieval", "rollback_resolution", "cli_generation", "config_autotune", "active_replay", "semantic_judge", "managed_blocks"] } }
+        "feature_flags": { "type": "array", "items": { "enum": ["runtime_probe", "fresh_home_admission", "dispatch_short_circuit", "evidence_supplement", "delivery_ttl", "feedback_ledger", "experience_retrieval", "rollback_resolution", "cli_generation", "config_autotune", "active_replay", "semantic_judge", "managed_blocks", "prompt_reminder"] } }
       }
     },
     "RecoveryStatus": {

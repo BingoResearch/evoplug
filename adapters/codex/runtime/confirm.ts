@@ -15,6 +15,15 @@ import type { McpConfirmHostSpec } from "@evoplug/host-runtime";
 
 export const CODEX_MCP_CONFIRM_FLAG = "--mcp-confirm";
 
+/**
+ * Internal helper mode for a future verified carrier. Codex has no verified
+ * third-party command registration API; this flag remains available only for
+ * direct runtime tests and a carrier must be verified before it is exposed.
+ * The runtime validates a closed grammar (`status`, `pending`, `jev`, `help`,
+ * or `ask <one safe id>`), and `ask` is the only write.
+ */
+export const CODEX_COMMAND_FLAG = "--command";
+
 export const CODEX_CONFIRM_SPEC: McpConfirmHostSpec = Object.freeze({
   host_id: "codex",
   server_name: "evoplug_confirm",

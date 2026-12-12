@@ -26,6 +26,7 @@ export * from "./registry.js";
 export * from "./read.js";
 export * from "./write.js";
 export * from "./binding.js";
+export * from "./blob-refs.js";
 
 interface FndStateRowPortOptions extends StateRowWriterOptions {
   readonly connection: SqliteConnection;

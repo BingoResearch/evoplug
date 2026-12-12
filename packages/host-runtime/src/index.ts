@@ -11,6 +11,10 @@ export type { RuntimeCall } from "@evoplug/core/host";
 
 export * from "./artifact.js";
 export * from "./config.js";
+export * from "./kernel-launch.js";
+export * from "./generation-guard.js";
+export * from "./runtime-starter.js";
+export * from "./evoplug-command.js";
 export * from "./load-guard.js";
 export * from "./redact.js";
 export * from "./client.js";

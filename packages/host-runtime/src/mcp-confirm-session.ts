@@ -19,7 +19,6 @@ export type HostInvocation = "interactive" | "non_interactive" | "unknown";
 
 /** Codex subcommands that never host a TUI. */
 const CODEX_NON_INTERACTIVE_SUBCOMMANDS: readonly string[] = Object.freeze([
-  "app-server",
   "exec-server",
   "exec",
   "review",
@@ -39,6 +38,15 @@ const CODEX_NON_INTERACTIVE_SUBCOMMANDS: readonly string[] = Object.freeze([
   "cloud",
   "debug"
 ]);
+
+/**
+ * `app-server` is left out of the list above: since the daemon split it can be
+ * the direct parent of the confirmation MCP server while the actual client is
+ * the TUI. Classifying it as non-interactive stopped the parent walk at the
+ * server and answered false for an interactive session. It stays `unknown`, so
+ * the walk continues: a TUI ancestor makes the session interactive, and a
+ * detached daemon (parent 1) still fails closed.
+ */
 
 /** Codex options whose next token is a value, not a subcommand. */
 const CODEX_VALUE_OPTIONS: readonly string[] = Object.freeze([
@@ -127,6 +135,7 @@ export function classifyHostInvocation(host_id: string, argv: readonly string[])
       if (token.startsWith("-")) continue;
       // First positional: a known subcommand means a non-TUI mode; anything
       // else is the optional initial prompt of the TUI.
+      if (token === "app-server") return "unknown";
       return CODEX_NON_INTERACTIVE_SUBCOMMANDS.includes(token) ? "non_interactive" : "interactive";
     }
     return "interactive";

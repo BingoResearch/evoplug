@@ -11,7 +11,7 @@ import type { ErrorEnvelope } from "../errors.js";
 import type { Result } from "../result.js";
 import type { SourceRef } from "../source-ref.js";
 import type { VersionBinding } from "../version-binding.js";
-import type { EvidenceGapCode, ConfirmationOrigin, JudgeExperienceCandidate } from "./types.js";
+import type { EvidenceGapCode, ConfirmationOrigin, JudgeExperienceCandidate, PlanLifecycleState, Issue, QuestionPlan, PlanState } from "./types.js";
 import type { EvdIndexErrorCode } from "./errors.js";
 
 /** A read-only requirement view from the frozen ledger (FND projection). */
@@ -148,6 +148,12 @@ export interface CoverageMissingEntry {
 }
 
 export interface CoverageSnapshotView {
+  /**
+   * Real EVD coverage snapshot identity (`coverage:<64hex>`). This is the
+   * authoritative value a `coverage_gap` confirmation must name; `view_key`
+   * is a legacy display key and never substitutes for it.
+   */
+  snapshot_id: string;
   view_key: string;
   missing: CoverageMissingEntry[];
   checked_requirement_ids: string[];
@@ -475,4 +481,110 @@ export interface ReviewHandoffCloseView {
 
 export interface ReviewHandoffReadPort {
   getHandoffCloseView(q: { handoff_id: string; issue_id: string }): Promise<Result<ReviewHandoffCloseView, ErrorEnvelope>>;
+}
+
+/* ------------------------------------------------------------------------- */
+/* QP durable prior-plan read port (Kernel-owned SQL)                         */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * Bounded keyset cursor for durable prior plans. `issue_id` stays fixed for
+ * one query; `plan_id` is the keyset position and must advance monotonically.
+ */
+export interface QpWorkCursor {
+  readonly issue_id: string;
+  readonly plan_id: string;
+}
+
+export interface QpPriorPlanRef {
+  readonly plan_id: string;
+  readonly plan_hash: string;
+  /** Latest lifecycle sequence for the plan, never a timestamp or row version. */
+  readonly state_seq: number;
+  readonly state: PlanLifecycleState;
+}
+
+export interface QpPriorPlanPage {
+  readonly items: readonly QpPriorPlanRef[];
+  readonly next: QpWorkCursor | null;
+}
+
+/**
+ * QP-owned read contract for the plans already persisted for one issue.
+ *
+ * The implementation is Kernel-owned (it owns the SQL); Core only declares the
+ * typed page shape. A reader must cover the complete scope by paging, fail
+ * closed on any read/hash/scope mismatch, and never return a partial page as
+ * if it were the whole set.
+ */
+export interface QpPriorPlanReadPort {
+  priorPlans(q: {
+    readonly binding: VersionBinding;
+    readonly issue_id: string;
+    readonly issue_key: string;
+    readonly after?: QpWorkCursor;
+    readonly limit: number;
+  }): Result<QpPriorPlanPage, ErrorEnvelope>;
+}
+
+/* ------------------------------------------------------------------------- */
+/* QP durable pending-work read port (Kernel-owned SQL)                       */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * Keyset cursor for durable pending work. `issue_id` is the keyset position
+ * and must advance strictly between pages.
+ */
+export interface QpPendingWorkCursor {
+  readonly issue_id: string;
+}
+
+/** A hydrated, still-eligible issue and its latest active plan. */
+export interface QpPendingWorkItem {
+  readonly issue: Issue;
+  readonly plan: QuestionPlan;
+  readonly plan_state: PlanState;
+  readonly last_transition_id: string;
+}
+
+export interface QpPendingWorkPage {
+  readonly items: readonly QpPendingWorkItem[];
+  readonly next: QpPendingWorkCursor | null;
+}
+
+/**
+ * QP-owned read contract for durable pending work that has no new discovery.
+ *
+ * The Kernel implementation owns every SELECT and must return rows hydrated
+ * through the real issue/plan repositories. It may not return a partial page
+ * as the complete set, and must fail closed on a storage, scope, hash or
+ * lifecycle mismatch. A new input epoch/goal/config or a terminal/delivered
+ * issue is not pending work.
+ */
+export interface QpPendingWorkReadPort {
+  pendingWork(q: {
+    readonly binding: VersionBinding;
+    readonly after?: QpPendingWorkCursor;
+    readonly limit: number;
+  }): Result<QpPendingWorkPage, ErrorEnvelope>;
+}
+
+/* ------------------------------------------------------------------------- */
+/* QP issue identity lookup (Kernel-owned SQL)                                */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * Point lookup for an already persisted issue with the same scope and
+ * `issue_key`. `active` reuses the existing identity in discovery; `terminal`
+ * suppresses a duplicate propose and never revives the issue.
+ */
+export type QpIssueIdentityMatch =
+  | { readonly kind: "active"; readonly issue: Issue }
+  | { readonly kind: "terminal"; readonly issue: Issue };
+
+export interface QpIssueIdentityLookupPort {
+  findIssue(q: {
+    readonly binding: VersionBinding;
+    readonly issue_key: string;
+  }): Result<QpIssueIdentityMatch | null, ErrorEnvelope>;
 }

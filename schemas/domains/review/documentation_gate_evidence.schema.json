@@ -1,0 +1,127 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:evoplug:schema:documentation_gate_evidence:1",
+  "title": "DocumentationGateEvidence",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "status",
+    "source_snapshot_sha256",
+    "claim_scope",
+    "review_scope",
+    "checks"
+  ],
+  "properties": {
+    "schema_version": { "type": "string", "const": "evoplug.documentation_gate_evidence/1" },
+    "status": { "$ref": "#/$defs/Verdict" },
+    "source_snapshot_sha256": { "$ref": "#/$defs/Sha256" },
+    "claim_scope": { "type": "string", "minLength": 1 },
+    "review_scope": { "$ref": "#/$defs/DocumentationReviewScope" },
+    "checks": { "$ref": "#/$defs/DocumentationChecks" }
+  },
+  "$defs": {
+    "Sha256": {
+      "title": "Sha256",
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "Verdict": {
+      "title": "Verdict",
+      "type": "string",
+      "enum": ["passed", "failed", "blocked", "unknown", "inconclusive", "not_run", "skipped", "not_evaluated"]
+    },
+    "ArtifactRef": {
+      "title": "ArtifactRef",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ref", "sha256"],
+      "properties": {
+        "ref": { "type": "string", "pattern": "^artifact:.+" },
+        "sha256": { "$ref": "#/$defs/Sha256" }
+      }
+    },
+    "DocumentationReviewDocument": {
+      "title": "DocumentationReviewDocument",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "path", "sha256", "qu_ai_wei_report"],
+      "properties": {
+        "id": { "type": "string", "enum": ["readme", "contract", "overview", "detailed_design", "test_design"] },
+        "path": {
+          "type": "string",
+          "enum": [
+            "README.md",
+            "docs/design/evoplug-内核契约与验收场景-2026-10-20.md",
+            "docs/design/evoplug-概要设计-2026-10-20.md",
+            "docs/design/evoplug-详细设计-2026-10-21.md",
+            "docs/design/evoplug-测试设计-2026-10-21.md"
+          ]
+        },
+        "sha256": { "$ref": "#/$defs/Sha256" },
+        "qu_ai_wei_report": { "$ref": "#/$defs/ArtifactRef" }
+      }
+    },
+    "DocumentationReviewScope": {
+      "title": "DocumentationReviewScope",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "documents"],
+      "properties": {
+        "schema_version": { "type": "string", "const": "evoplug.documentation_review_scope/1" },
+        "documents": {
+          "type": "array",
+          "minItems": 5,
+          "maxItems": 5,
+          "items": { "$ref": "#/$defs/DocumentationReviewDocument" }
+        }
+      }
+    },
+    "DocumentationChecks": {
+      "title": "DocumentationChecks",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["qu_ai_wei", "consistency", "research_inputs", "open_p0"],
+      "properties": {
+        "qu_ai_wei": {
+          "title": "DocumentationQuAiWeiCheck",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status"],
+          "properties": { "status": { "$ref": "#/$defs/Verdict" } }
+        },
+        "consistency": {
+          "title": "DocumentationConsistencyCheck",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status", "evidence_refs"],
+          "properties": {
+            "status": { "$ref": "#/$defs/Verdict" },
+            "evidence_refs": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/ArtifactRef" } }
+          }
+        },
+        "research_inputs": {
+          "title": "DocumentationResearchInputsCheck",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status", "evidence_refs"],
+          "properties": {
+            "status": { "$ref": "#/$defs/Verdict" },
+            "evidence_refs": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/ArtifactRef" } }
+          }
+        },
+        "open_p0": {
+          "title": "DocumentationOpenP0Check",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status", "count", "evidence_ref"],
+          "properties": {
+            "status": { "$ref": "#/$defs/Verdict" },
+            "count": { "type": "integer", "minimum": 0 },
+            "evidence_ref": { "$ref": "#/$defs/ArtifactRef" }
+          }
+        }
+      }
+    }
+  }
+}

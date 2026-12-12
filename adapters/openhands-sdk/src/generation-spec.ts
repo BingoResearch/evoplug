@@ -54,7 +54,16 @@ export interface GenerationSpecDeclaration {
   readonly legacy_default_backend?: boolean;
 }
 
-export const OPENHANDS_GENERATION_SPEC: GenerationSpecDeclaration = Object.freeze({
+const CREDENTIAL_ENV = Symbol.for("evoplug.cli_generation.credential_env_vars");
+
+/**
+ * The OpenHands glue reads model/base_url/api_key from the user's settings
+ * file, not from environment variables, so there is no process key to merge.
+ */
+const PROVIDER_CREDENTIAL_ENV: readonly string[] = Object.freeze([]);
+
+export const OPENHANDS_GENERATION_SPEC: GenerationSpecDeclaration = Object.freeze(
+  Object.defineProperty({
   schema_version: "rsi.cli_generation_spec/1" as const,
   backend_id: "openhands-sdk.local_conversation",
   host_id: OPENHANDS_HOST_ID,
@@ -77,4 +86,8 @@ export const OPENHANDS_GENERATION_SPEC: GenerationSpecDeclaration = Object.freez
   protocol_versions: Object.freeze(["openhands-local-conversation/1"]),
   network: "enabled" as const,
   glue_script: "runtime/generation_local_conversation.py"
-});
+  }, CREDENTIAL_ENV, {
+    value: PROVIDER_CREDENTIAL_ENV,
+    enumerable: false
+  })
+);

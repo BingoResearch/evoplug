@@ -7,6 +7,8 @@ import { jsonValueOf } from "../types.js";
 import type { SqlRow, StatementSource } from "../types.js";
 import { insertQuarantine } from "../schema/quarantine.js";
 import type { BlobStore } from "../blob/store.js";
+import { collectStateRowBlobHashes } from "../state-row/blob-refs.js";
+import { STATE_ROW_REGISTRATIONS } from "@evoplug/core";
 
 /** Default blob retention: 30 days. */
 const BLOB_RETENTION_DAYS = 30;
@@ -107,6 +109,63 @@ function readJournalBlobClosure(
 }
 
 /**
+ * Read-only closure from registered typed rows.
+ *
+ * Only tables and paths declared by the registry are read. A missing FND table
+ * is corruption; an absent optional-domain table is skipped per the existing
+ * home contract. Unreadable JSON or an invalid `blob://` ref rejects the whole
+ * run, so GC can never delete a blob it could not prove unreferenced.
+ */
+function readRegisteredRowBlobClosure(
+  source: StatementSource,
+): Result<ReadonlySet<Hash>, ErrorEnvelope> {
+  const closure = new Set<Hash>();
+  for (const registration of STATE_ROW_REGISTRATIONS) {
+    if (registration.blob_ref_paths.length === 0) continue;
+    try {
+      const present = source
+        .prepare<{ present: number }>(
+          "SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = :name",
+        )
+        .get({ name: registration.table });
+      if (present === undefined) {
+        if (registration.owner_domain === "fnd") {
+          return {
+            ok: false,
+            status: "rejected",
+            error: storageError({
+              code: "E_STORAGE_CORRUPT",
+              stage: "storage.gc",
+              details: fieldDetails(`registry.table.${registration.table}`, "missing_fnd_table"),
+            }),
+          };
+        }
+        continue;
+      }
+      const rows = source
+        .prepare<SqlRow>(`SELECT * FROM ${registration.table}`)
+        .all();
+      for (const row of rows) {
+        const collected = collectStateRowBlobHashes(registration.row_schema, row);
+        if (!collected.ok) return collected;
+        for (const hash of collected.value) closure.add(hash);
+      }
+    } catch {
+      return {
+        ok: false,
+        status: "rejected",
+        error: storageError({
+          code: "E_STORAGE_IO",
+          stage: "storage.gc",
+          details: { kind: "none" },
+        }),
+      };
+    }
+  }
+  return { ok: true, status: "ok", value: closure };
+}
+
+/**
  * Runs one GC pass. `dry_run` only counts. `apply` deletes only blobs with no
  * `blob_ref`, no journal frame reference, and a verified hash; a hash mismatch
  * or missing file quarantines the row instead of deleting it.
@@ -141,6 +200,11 @@ export function runGarbageCollection(args: {
     return closureResult;
   }
   const journalClosure = closureResult.value;
+  const registeredClosureResult = readRegisteredRowBlobClosure(source);
+  if (!registeredClosureResult.ok) {
+    return registeredClosureResult;
+  }
+  const registeredClosure = registeredClosureResult.value;
   const blobRows = source
     .prepare<BlobRow>(
       `SELECT blob_hash, byte_length, relative_path, state, created_at
@@ -167,7 +231,9 @@ export function runGarbageCollection(args: {
     const hash = row.blob_hash;
     const byteLength = Number(row.byte_length);
     const referenced =
-      (refCounts.get(hash) ?? 0) > 0 || journalClosure.has(hash as Hash);
+      (refCounts.get(hash) ?? 0) > 0 ||
+      journalClosure.has(hash as Hash) ||
+      registeredClosure.has(hash as Hash);
     if (row.state !== "present" || referenced || Number(row.created_at) > cutoff) {
       keepBlobs += 1;
       continue;

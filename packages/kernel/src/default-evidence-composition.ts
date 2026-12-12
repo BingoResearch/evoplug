@@ -11,11 +11,13 @@
  *        judgment, decision record, delivery)
  *
  * Every configured value is read from persisted rows. There is no frozen
- * rule that picks between two capability profile keys, two Jev profiles, or
- * two validator rows, so this module refuses with a field-level envelope
- * instead of selecting one. The same rule applies to the judge budget scope:
- * all fields are copied from the active `bpol/1` judge scope; this module
- * never supplies a default.
+ * rule that picks between two capability profile keys or two validator rows,
+ * so this module refuses with a field-level envelope instead of selecting one.
+ * Jev service profiles are the exception: a home keeps one effective Jev
+ * configuration, so the row from the most recent `setup jev` write wins and
+ * earlier profiles are superseded without being deleted. The same rule applies
+ * to the judge budget scope: all fields are copied from the active `bpol/1`
+ * judge scope; this module never supplies a default.
  *
  * The only field translation is `deadline_ms <- scope.wall_ms`: `RunBudget`
  * has one wall-clock field and the `bpol/1` judge scope calls the same
@@ -49,7 +51,7 @@ import type {
   QuestionPlanRepository
 } from "@evoplug/core/evidence";
 import type { BlobStore, JournalWriter, SqliteConnection } from "@evoplug/storage";
-import type { SourceRefPort } from "@evoplug/core";
+import type { SourceRef, SourceRefPort } from "@evoplug/core";
 import {
   computeDeliveryExpiresAt,
   type DeliveryTtlPolicy
@@ -64,7 +66,7 @@ import type { DefaultEvidenceWriterBundle } from "./default-evidence-writer.js";
 import { createEvidenceBindingReadPort } from "./evidence-binding-reader.js";
 import type { EvidenceBindingReadPort } from "./evidence-binding-reader.js";
 import { runOnlineDownstream } from "./online-pipeline.js";
-import { prepareDecisionInputs, prepareDeliveryProjection } from "./online-preparation.js";
+import { buildDeliveryPending, prepareDecisionInputs, prepareDeliveryProjection } from "./online-preparation.js";
 import type {
   CommittedHostEvent,
   DecisionInputsPipelinePort,
@@ -105,6 +107,8 @@ export interface DefaultEvidenceCompositionDeps {
   readonly jev_transport?: SemanticBackendPort;
   /** Feature gate for Jev semantic judgement; off unless explicitly true. */
   readonly semantic_judge?: boolean;
+  /** Opt-in model-context reminder delivery; gates the pending entry too. */
+  readonly prompt_reminder?: boolean;
   readonly dispatch?: DispatchPipelineOptions;
   readonly evidence_supplement?: SupplementPipelineOptions;
   readonly now: () => number;
@@ -255,6 +259,8 @@ function profileBlocked(path: string, rule: string): ErrorEnvelope {
 export interface ResolvedEvidenceBinding {
   readonly backend: SemanticBackendRef;
   readonly service_profile: JevServiceProfile | SemanticBackendCapability;
+  /** Persisted `evd_service_profile.profile_id` selected for this binding. */
+  readonly service_profile_id: Id;
   readonly service_profile_key: Hash;
   readonly validator_binding_id: Id;
   readonly validator_binding_key: Hash;
@@ -274,6 +280,40 @@ function persistedProfileKeys(connection: SqliteConnection): readonly string[] {
     )
     .all();
   return rows.map((row) => row.profile_key);
+}
+
+/**
+ * The most recently written profile key for one body schema, optionally
+ * restricted to one `backend_kind`. `setup jev` allocates a new
+ * content-addressed key when the endpoint or the model changes but keeps the
+ * previous row for history, so recency is the selection rule. `rowid` breaks a
+ * same-millisecond tie in write order, matching `readPersistedJevProfile`.
+ */
+function latestProfileKeyForSchema(
+  connection: SqliteConnection,
+  schema: string,
+  backendKind?: SemanticBackendCapability["backend_kind"]
+): string | null {
+  const base = `SELECT profile_key FROM evd_service_profile
+        WHERE json_extract(body_json, '$.schema_version') = :schema`;
+  const row =
+    backendKind === undefined
+      ? connection
+          .prepare<{ profile_key: string }>(
+            `${base}
+        ORDER BY created_at DESC, rowid DESC
+        LIMIT 1`
+          )
+          .get({ schema })
+      : connection
+          .prepare<{ profile_key: string }>(
+            `${base}
+          AND json_extract(body_json, '$.backend_kind') = :backend_kind
+        ORDER BY created_at DESC, rowid DESC
+        LIMIT 1`
+          )
+          .get({ schema, backend_kind: backendKind });
+  return row?.profile_key ?? null;
 }
 
 /**
@@ -465,6 +505,9 @@ export function readDefaultJudgeBudget(
  * The capability row is authoritative for the backend reference. A Jev typed
  * backend additionally needs its model/wire profile; `local_classifier` and
  * `other` use the capability body itself as `EvdPipelineDeps.service_profile`.
+ * When several Jev profiles or `jev_typed` capabilities are persisted (an
+ * endpoint or model switch), the most recently written one is the effective
+ * configuration. Other backend kinds must resolve to exactly one row.
  */
 export async function resolveDefaultEvidenceBinding(
   connection: SqliteConnection,
@@ -475,7 +518,11 @@ export async function resolveDefaultEvidenceBinding(
     return err(evidenceUnknown("evd.service_profile", "no_persisted_row"));
   }
 
-  const capabilities: Array<{ key: Hash; value: SemanticBackendCapability }> = [];
+  const capabilities: Array<{
+    key: Hash;
+    profile_id: Id;
+    value: SemanticBackendCapability;
+  }> = [];
   const jevProfiles: Array<{
     key: Hash;
     acceptance: "eligible" | "shadow_only" | "blocked";
@@ -488,7 +535,7 @@ export async function resolveDefaultEvidenceBinding(
     if (!latest.ok) return latest;
     const row = latest.value;
     if (row.body_json.schema_version === "rsi.semantic_backend_capability/1") {
-      capabilities.push({ key: key as Hash, value: row.body_json });
+      capabilities.push({ key: key as Hash, profile_id: row.profile_id, value: row.body_json });
     } else if (row.body_json.schema_version === "rsi.jev_service_profile/1") {
       jevProfiles.push({
         key: key as Hash,
@@ -506,15 +553,26 @@ export async function resolveDefaultEvidenceBinding(
   if (capabilities.length === 0) {
     return err(evidenceUnknown("evd.service_profile.capability", "capability_row_missing"));
   }
+  // A `jev_typed` capability carries the `provider:model` identity, so a model
+  // switch is an ordinary user action that appends a second key. It follows
+  // the same recency rule as the Jev profile. Every other backend kind keeps
+  // the frozen "exactly one row" rule.
+  let capabilityEntry = capabilities[0];
   if (capabilities.length > 1) {
-    return err(
-      evidenceUnknown(
-        "evd.service_profile.profile_key",
-        `ambiguous_capability_profile_keys:${sortedUnique(capabilities.map((entry) => entry.key)).join(",")}`
-      )
-    );
+    const jevOnly = capabilities.every((entry) => entry.value.backend_kind === "jev_typed");
+    const latestKey = jevOnly
+      ? latestProfileKeyForSchema(connection, "rsi.semantic_backend_capability/1", "jev_typed")
+      : null;
+    capabilityEntry = capabilities.find((entry) => entry.key === latestKey);
+    if (capabilityEntry === undefined) {
+      return err(
+        evidenceUnknown(
+          "evd.service_profile.profile_key",
+          `ambiguous_capability_profile_keys:${sortedUnique(capabilities.map((entry) => entry.key)).join(",")}`
+        )
+      );
+    }
   }
-  const capabilityEntry = capabilities[0];
   if (capabilityEntry === undefined) {
     return err(evidenceUnknown("evd.service_profile.capability", "capability_row_missing"));
   }
@@ -527,19 +585,18 @@ export async function resolveDefaultEvidenceBinding(
 
   let serviceProfile: JevServiceProfile | SemanticBackendCapability = capability;
   let serviceProfileKey: Hash = capability.capability_key;
+  let serviceProfileId: Id = capabilityEntry.profile_id;
   if (capability.backend_kind === "jev_typed") {
     if (jevProfiles.length === 0) {
       return err(evidenceUnknown("evd.service_profile.jev", "jev_profile_row_missing"));
     }
-    if (jevProfiles.length > 1) {
-      return err(
-        evidenceUnknown(
-          "evd.service_profile.jev.profile_key",
-          `ambiguous_jev_profile_keys:${sortedUnique(jevProfiles.map((entry) => entry.key)).join(",")}`
-        )
-      );
-    }
-    const entry = jevProfiles[0];
+    // One home keeps one effective Jev configuration: `setup jev` shadows the
+    // previous profile when the endpoint changes, so the newest write wins.
+    // Superseded rows stay for history and dispatch identity never reads them.
+    const latestKey = jevProfiles.length === 1
+      ? jevProfiles[0]?.key
+      : latestProfileKeyForSchema(connection, "rsi.jev_service_profile/1");
+    const entry = jevProfiles.find((candidate) => candidate.key === latestKey);
     if (entry === undefined) {
       return err(evidenceUnknown("evd.service_profile.jev", "jev_profile_row_missing"));
     }
@@ -550,6 +607,7 @@ export async function resolveDefaultEvidenceBinding(
     if (!profile.ok) return profile;
     serviceProfile = profile.value;
     serviceProfileKey = profile.value.profile_key;
+    serviceProfileId = profile.value.profile_id;
   }
 
   const policyHash = semanticPolicyHash();
@@ -616,6 +674,7 @@ export async function resolveDefaultEvidenceBinding(
   return ok({
     backend: checked.value.backend,
     service_profile: serviceProfile,
+    service_profile_id: serviceProfileId,
     service_profile_key: serviceProfileKey,
     validator_binding_id: validatorRow.validator_binding_id,
     validator_binding_key: validatorBindingKey,
@@ -637,6 +696,14 @@ export interface JevTransportInjection {
   readonly credentials?: CredentialReferenceResolver;
   readonly http?: SemanticHttpExecutor;
   readonly allowed_hosts?: readonly string[];
+  /**
+   * Long-lived `serve` only. It records the endpoint the user just
+   * re-authorized through `setup jev` by moving that host into
+   * `allowed_hosts`. Its presence opts the guarded transport into
+   * re-composing after an authorized persisted binding change; without it the
+   * transport keeps the fail-closed drift fence.
+   */
+  readonly authorize_endpoint?: (host: string) => void;
 }
 
 export type JevTransportCompositionBlockedReason =
@@ -776,16 +843,26 @@ function bindingDriftOutcome(): SemanticBackendTransportOutcome {
 
 /**
  * Wraps the concrete transport so every dispatch re-resolves the persisted
- * binding and compares it with the startup selection. A missing, ambiguous or
- * changed profile/capability/validator rejects before credentials or HTTP;
- * there is no hot reload.
+ * binding and compares it with the active selection. A missing, ambiguous or
+ * changed profile/capability/validator rejects before credentials or HTTP.
+ * `refresh` is supplied only by the long-lived `serve` surface; when present,
+ * a changed binding is re-composed from the newly persisted row instead of
+ * being rejected, and only for an endpoint the host already authorized.
  */
+interface JevTransportRefresh {
+  readonly transport: SemanticBackendPort;
+  readonly expected: JevDispatchIdentity;
+}
+
 function guardComposedTransport(input: {
   readonly connection: SqliteConnection;
   readonly binding: EvidenceBindingReadPort;
   readonly transport: SemanticBackendPort;
   readonly expected: JevDispatchIdentity;
+  readonly refresh?: () => Promise<JevTransportRefresh | null>;
 }): SemanticBackendPort {
+  let active = input.transport;
+  let expected = input.expected;
   return {
     async invoke(invocation) {
       if (invocation.signal.aborted) {
@@ -800,12 +877,18 @@ function guardComposedTransport(input: {
       if (invocation.signal.aborted) {
         return { status: "cancelled", received_at: Date.now() };
       }
-      if (!current.ok) return bindingDriftOutcome();
-      const observed = dispatchIdentity(current.value);
-      if (observed === null || !sameDispatchIdentity(input.expected, observed)) {
-        return bindingDriftOutcome();
+      const observed = current.ok ? dispatchIdentity(current.value) : null;
+      if (observed === null || !sameDispatchIdentity(expected, observed)) {
+        if (input.refresh === undefined) return bindingDriftOutcome();
+        const refreshed = await input.refresh();
+        if (refreshed === null) return bindingDriftOutcome();
+        active = refreshed.transport;
+        expected = refreshed.expected;
       }
-      return input.transport.invoke(invocation);
+      if (invocation.signal.aborted) {
+        return { status: "cancelled", received_at: Date.now() };
+      }
+      return active.invoke(invocation);
     }
   };
 }
@@ -930,13 +1013,51 @@ export async function composeDefaultJevTransport(input: {
     http: injection.http,
     allowed_hosts: injection.allowed_hosts
   });
+  // Only the long-lived server opts into hot reload; a caller-supplied
+  // injection keeps the strict drift fence. Re-composition still requires the
+  // newly persisted endpoint host to be in the already-authorized set, which
+  // only the kernel's own provisioning handler extends.
+  const refresh = typeof injection.authorize_endpoint !== "function"
+    ? undefined
+    : async (): Promise<JevTransportRefresh | null> => {
+        let current: Result<ResolvedEvidenceBinding, ErrorEnvelope>;
+        try {
+          current = await resolveDefaultEvidenceBinding(input.connection, input.binding);
+        } catch {
+          return null;
+        }
+        if (!current.ok) return null;
+        const nextExpected = dispatchIdentity(current.value);
+        if (nextExpected === null) return null;
+        if (
+          current.value.backend.backend_kind !== "jev_typed" ||
+          current.value.service_profile.schema_version !== "rsi.jev_service_profile/1"
+        ) {
+          return null;
+        }
+        if (!hasAllowedHosts(injection.allowed_hosts)) return null;
+        if (!hasCredentialResolver(injection.credentials)) return null;
+        if (!hasHttpExecutor(injection.http)) return null;
+        const credentials = injection.credentials;
+        const http = injection.http;
+        return {
+          transport: createSemanticBackendTransport({
+            profile: current.value.service_profile,
+            credentials,
+            http,
+            allowed_hosts: injection.allowed_hosts
+          }),
+          expected: nextExpected
+        };
+      };
   return {
     status: "composed",
     transport: guardComposedTransport({
       connection: input.connection,
       binding: input.binding,
       transport,
-      expected
+      expected,
+      ...(refresh === undefined ? {} : { refresh })
     }),
     resolved: binding
   };
@@ -958,6 +1079,14 @@ export function createDefaultDecisionInputsPort(): DecisionInputsPipelinePort {
   };
 }
 
+/** Creation op row resolved for the delivery reminder classification. */
+type DeliveryRequirementOpRow = {
+  readonly branch_id: string;
+  readonly origin: string | null;
+  readonly op: string | null;
+  readonly effective_input_epoch: number | null;
+};
+
 /**
  * Wraps delivery create/enqueue and performs the durable content freeze before
  * row creation. A TTL is an explicit composition input; without one this
@@ -972,6 +1101,10 @@ export function createDefaultDeliveryPort(
     readonly expiry_ms?: number;
     readonly ttl?: DeliveryTtlPolicy;
     readonly next_input_epoch_at?: number | null | (() => number | null | undefined);
+    /** Read-only connection used to classify requirement status/origin. */
+    readonly connection?: SqliteConnection;
+    /** Write the delivery pending entry only while the reminder is enabled. */
+    readonly prompt_reminder?: boolean;
   }
 ): DeliveryPipelinePort {
   return {
@@ -1009,7 +1142,134 @@ export function createDefaultDeliveryPort(
         aggregate: input.aggregate,
         pack: input.pack,
         now,
-        expires_at: expires.value
+        expires_at: expires.value,
+        ...(input.audit_only_reason === undefined
+          ? {}
+          : { audit_only_reason: input.audit_only_reason }),
+        requirement_lookup: (requirementId) => {
+          const connection = options?.connection;
+          if (connection === undefined) return null;
+          const taskId = String(input.event.binding.task_id);
+          const eventBranchId = String(input.event.binding.branch_id);
+          const eventWatermark = input.event.binding.watermark;
+          // A requirement is created by an `add` or a `supersede` op; both
+          // populate `created_requirement_id`. Later `clarify`/`confirm` ops
+          // write further revisions, so the creation op is keyed by the
+          // requirement identity rather than by the latest revision. Scope it
+          // to the row's branch and pick deterministically.
+          const creationOp = (branchId: string): DeliveryRequirementOpRow | null => {
+            try {
+              return (
+                connection
+                  .prepare<DeliveryRequirementOpRow>(
+                    `SELECT o.branch_id AS branch_id,
+                            o.actor_origin AS origin,
+                            o.op AS op,
+                            o.effective_input_epoch AS effective_input_epoch
+                       FROM requirement_op o
+                      WHERE o.created_requirement_id = :id
+                        AND o.task_id = :task_id
+                        AND o.branch_id = :branch_id
+                        AND o.op IN ('add','supersede')
+                      ORDER BY o.recorded_at ASC, o.op_id ASC
+                      LIMIT 1`
+                  )
+                  .get({ id: requirementId, task_id: taskId, branch_id: branchId }) ?? null
+              );
+            } catch {
+              return null;
+            }
+          };
+          try {
+            let branchId = eventBranchId;
+            let asOf = eventWatermark;
+            const visited = new Set<string>();
+            while (!visited.has(branchId)) {
+              visited.add(branchId);
+              // Highest revision that existed at this branch's inherited
+              // watermark. A fork keeps the ancestor's requirement rows, so the
+              // child is resolved through its parent chain instead of reading
+              // the ancestor's post-fork revisions.
+              const row = connection
+                .prepare<{ status: string; created_by_op_id: string }>(
+                  `SELECT r.status AS status,
+                          r.created_by_op_id AS created_by_op_id
+                     FROM requirement r
+                    WHERE r.requirement_id = :id
+                      AND r.task_id = :task_id
+                      AND r.branch_id = :branch_id
+                      AND r.valid_from_event <= :as_of
+                    ORDER BY r.revision DESC
+                    LIMIT 1`
+                )
+                .get({
+                  id: requirementId,
+                  task_id: taskId,
+                  branch_id: branchId,
+                  as_of: asOf
+                });
+              if (row !== undefined) {
+                let op = creationOp(branchId);
+                if (op === null) {
+                  // Rebuilt/imported ledgers may omit the creation op row; the
+                  // row's own creator pointer is still the authoritative hint.
+                  try {
+                    op =
+                      connection
+                        .prepare<DeliveryRequirementOpRow>(
+                          `SELECT branch_id AS branch_id,
+                                  actor_origin AS origin,
+                                  op AS op,
+                                  effective_input_epoch AS effective_input_epoch
+                             FROM requirement_op
+                            WHERE op_id = :op_id
+                            LIMIT 1`
+                        )
+                        .get({ op_id: row.created_by_op_id }) ?? null;
+                  } catch {
+                    op = null;
+                  }
+                }
+                return {
+                  status: String(row.status),
+                  origin: op?.origin === null || op === null ? "unknown" : String(op.origin),
+                  op: op?.op === null || op === null ? "unknown" : String(op.op),
+                  // The epoch is a per-branch input round. An inherited
+                  // requirement was stated in an ancestor branch, so its epoch
+                  // would name a different turn here and is reported as unknown.
+                  effective_input_epoch:
+                    op !== null &&
+                    String(op.branch_id) === eventBranchId &&
+                    typeof op.effective_input_epoch === "number"
+                      ? op.effective_input_epoch
+                      : null
+                };
+              }
+              const parent = connection
+                .prepare<{
+                  parent_branch_id: string | null;
+                  forked_from_watermark: number | null;
+                }>(
+                  `SELECT parent_branch_id, forked_from_watermark
+                     FROM branch
+                    WHERE branch_id = :id`
+                )
+                .get({ id: branchId });
+              if (
+                parent === undefined ||
+                parent.parent_branch_id === null ||
+                parent.forked_from_watermark === null
+              ) {
+                return null;
+              }
+              branchId = String(parent.parent_branch_id);
+              asOf = Number(parent.forked_from_watermark);
+            }
+            return null;
+          } catch {
+            return null;
+          }
+        }
       });
       if (!prepared.ok) return err({ ...prepared.error, stage: DELIVERY_STAGE });
       const preparedDeliveryId = prepared.value.content.delivery_id;
@@ -1022,6 +1282,52 @@ export function createDefaultDeliveryPort(
       if (!verified.ok || !verified.value.present || !verified.value.hash_matches) {
         return err(evidenceUnknown("DeliveryPipelinePort.prepare.content_ref", "blob_verification_failed", DELIVERY_STAGE));
       }
+      // The runtime bridge only renders a delivery that has a pending entry
+      // bound to a persisted trigger event. The write happens with the
+      // delivery frame below; a missing trigger or session is not fabricated.
+      let pending: ReturnType<typeof buildDeliveryPending> | undefined;
+      if (
+        input.audit_only_reason === undefined &&
+        options.prompt_reminder === true &&
+        input.trigger_event_id !== undefined &&
+        input.trigger_event_id !== null &&
+        options.connection !== undefined
+      ) {
+        try {
+          const trigger = options.connection
+            .prepare<{ source_event_ref: string | null }>(
+              `SELECT source_event_ref FROM trigger_event WHERE trigger_event_id = :id`
+            )
+            .get({ id: input.trigger_event_id });
+          const session = options.connection
+            .prepare<{ session_id: string }>(
+              `SELECT session_id FROM host_runtime_session
+                WHERE host_id = :host AND config_space = :config_space
+                  AND native_session_id = :native AND state = 'ready'
+                  AND lease_expires_at > :now
+                ORDER BY last_seen_at DESC LIMIT 1`
+            )
+            .get({
+              host: input.event.draft.host_id,
+              config_space: input.event.draft.config_space,
+              native: input.event.draft.native_session_id,
+              now
+            });
+          if (typeof trigger?.source_event_ref === "string" && trigger.source_event_ref.length > 0) {
+            pending = buildDeliveryPending({
+              event: input.event,
+              plan: prepared.value.plan,
+              delivery_id: preparedDeliveryId,
+              trigger_event_id: input.trigger_event_id,
+              boundary_event_ref: trigger.source_event_ref as SourceRef,
+              session_ref: session?.session_id ?? input.event.draft.native_session_id,
+              now
+            });
+          }
+        } catch {
+          pending = undefined;
+        }
+      }
       return ok({
         plan: prepared.value.plan,
         content: {
@@ -1030,7 +1336,8 @@ export function createDefaultDeliveryPort(
           delivery_id: preparedDeliveryId,
           content_bytes: prepared.value.content_bytes
         },
-        outbox: prepared.value.outbox
+        outbox: prepared.value.outbox,
+        ...(pending === undefined ? {} : { pending })
       });
     },
     create: (input) => delivery.create(input),
@@ -1087,6 +1394,7 @@ function downstreamDeps(input: {
       writer: input.writer,
       backend: input.resolved.backend,
       service_profile: input.resolved.service_profile,
+      service_profile_id: input.resolved.service_profile_id,
       service_profile_key: input.resolved.service_profile_key,
       validator_binding_id: input.resolved.validator_binding_id,
       validator_binding_key: input.resolved.validator_binding_key,
@@ -1181,6 +1489,8 @@ export function createDefaultEvidenceComposition(
         delivery: createDefaultDeliveryPort(input.delivery, {
           blob_store: deps.blob_store,
           now: deps.now,
+          connection: deps.read_connection,
+          prompt_reminder: deps.prompt_reminder === true,
           ...(deps.delivery_ttl === undefined ? {} : { ttl: deps.delivery_ttl }),
           ...(deps.delivery_expiry_ms === undefined ? {} : { expiry_ms: deps.delivery_expiry_ms }),
           ...(deps.delivery_next_input_epoch_at === undefined

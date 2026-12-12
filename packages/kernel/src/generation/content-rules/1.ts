@@ -1,12 +1,13 @@
 /**
  * Generation content rules, version `content-rules/1`.
  *
- * The text is the English rule set from
- * `docs/design/evoplug-生成内容规则-2026-11-17.md` sections 2 to 5, copied
- * verbatim. It composes with, and is emitted before, the
- * `rsi.generator_protocol/1` output contract in the review generation prompt.
- * The protocol constrains the wire envelope; these rules constrain what a
- * candidate may say.
+ * Frozen at the text published in `v0.1.0-alpha.1`. It stays available for
+ * replay of historical proposals; the generation chain reads
+ * `content-rules/2`. The text is the English rule set from
+ * `docs/design/evoplug-生成内容规则-2026-11-17.md` sections 2 to 5. It
+ * composes with, and is emitted before, the `rsi.generator_protocol/1` output
+ * contract in the review generation prompt. The protocol constrains the wire
+ * envelope; these rules constrain what a candidate may say.
  */
 
 export const CONTENT_RULES_VERSION = "content-rules/1" as const;

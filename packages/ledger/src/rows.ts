@@ -136,6 +136,11 @@ export type StateFactStateRow = {
   readonly observed_at: number;
   readonly stale: 0 | 1;
   readonly stale_reason: "artifact_changed" | "verifier_invalidated" | "correction" | "explicit" | null;
+  /**
+   * Committed event that moved the fact to `stale=1`. Absent on rows written
+   * before migration 0008 and on facts that were never invalidated.
+   */
+  readonly stale_trigger_event_id?: Id<"ev"> | null;
   readonly content_hash: Hash;
   readonly row_version: number;
 };

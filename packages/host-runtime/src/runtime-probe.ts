@@ -175,8 +175,15 @@ function verdictsFromObservation(
   return {
     input_capture: session,
     stable_boundary: session,
-    compaction_event: observation.compaction,
-    association: session && (observation.message_id !== null || observation.tool_call_id !== null)
+    // Compaction is only observable on a compaction carrier, and association
+    // only when this carrier actually exposes a message or tool id. Reporting
+    // `false` from any other hook would turn an unperformed check into a
+    // failed one.
+    compaction_event: observation.compaction ? true : "unknown",
+    association:
+      session && (observation.message_id !== null || observation.tool_call_id !== null)
+        ? true
+        : "unknown"
   };
 }
 

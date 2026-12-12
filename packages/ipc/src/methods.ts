@@ -45,6 +45,7 @@ import type {
   WriteApplyRequest,
   WriteResult,
 } from "@evoplug/core";
+import { isRecord } from "@evoplug/core";
 import type { BranchForkResult } from "@evoplug/ledger";
 import type {
   BudgetClaimRequest,
@@ -135,6 +136,7 @@ export type IpcMethod =
   | "status.get"
   | "cli.execute"
   | "host.attach.execute"
+  | "host.attach.probe_control"
   | "maintenance.gc"
   | "config.space.capture"
   | "config.space.read_fields"
@@ -145,7 +147,8 @@ export type IpcMethod =
   | "config.trial.request_rollback"
   | "config.trial.close"
   | "config.trial.reconcile"
-  | "config.promotion.collect";
+  | "config.promotion.collect"
+  | "jev.provision.execute";
 
 export interface IpcParams {
   "system.describe": Record<string, never>;
@@ -255,7 +258,10 @@ export interface IpcParams {
     project_root?: string;
     /** Appendix J.5: caller's path/locale environment snapshot. */
     host_env?: Record<string, string | undefined>;
+    /** One-shot caller opt-out; can only narrow the current configuration. */
+    skip_probe?: boolean;
   };
+  "host.attach.probe_control": Record<string, never>;
   "maintenance.gc": { mode: "dry_run" | "apply"; retention_days?: number };
   "config.space.capture": ConfigSpaceSelector;
   "config.space.read_fields": {
@@ -276,6 +282,53 @@ export interface IpcParams {
     spec: FieldSpec;
     deadline_ms?: number;
   };
+  /**
+   * `setup jev` hands the write to the running kernel while `serve` holds the
+   * writer lock. The key never travels in these params: the profile carries
+   * only its `credential_ref`. The provider-evidence bytes from the caller's
+   * metadata probe cross as base64 so the server does not repeat the probe
+   * against the user's key. When the caller supplied a stdin key it sets
+   * `skip_self_check`, writes the key itself after the write returns, and runs
+   * the self-check with the in-memory value.
+   */
+  "jev.provision.execute": {
+    profile: JsonValue;
+    capability: JsonValue;
+    expected_profile_version?: number;
+    expected_capability_version?: number;
+    evidence_bytes_base64?: string | null;
+    warnings?: readonly string[];
+    skip_self_check?: boolean;
+  };
+}
+
+/**
+ * Read-only support declaration for the caller's attach-probe opt-out.
+ * `supported: true` describes this code version only; it makes no host,
+ * credential, provider or generation claim.
+ */
+export interface HostAttachProbeControl {
+  readonly schema_version: "rsi.host_attach_probe_control/1";
+  readonly control_version: 1;
+  readonly supported: true;
+}
+
+export const HOST_ATTACH_PROBE_CONTROL: HostAttachProbeControl = Object.freeze({
+  schema_version: "rsi.host_attach_probe_control/1",
+  control_version: 1,
+  supported: true,
+});
+
+/** The exact three-field contract; extra or missing keys are unsupported. */
+export function isHostAttachProbeControl(value: unknown): value is HostAttachProbeControl {
+  if (!isRecord(value) || Object.keys(value).length !== 3) {
+    return false;
+  }
+  return (
+    value["schema_version"] === HOST_ATTACH_PROBE_CONTROL.schema_version &&
+    value["control_version"] === HOST_ATTACH_PROBE_CONTROL.control_version &&
+    value["supported"] === HOST_ATTACH_PROBE_CONTROL.supported
+  );
 }
 
 export interface IpcResult {
@@ -320,6 +373,7 @@ export interface IpcResult {
   "status.get": SystemStatus;
   "cli.execute": JsonValue;
   "host.attach.execute": JsonValue;
+  "host.attach.probe_control": HostAttachProbeControl;
   "maintenance.gc": GcReport;
   "config.space.capture": ConfigResult<ConfigSpaceSnapshot>;
   "config.space.read_fields": ConfigResult<readonly FieldReadback[]>;
@@ -331,6 +385,8 @@ export interface IpcResult {
   "config.trial.close": ConfigResult<ConfigTrial>;
   "config.trial.reconcile": ConfigResult<ReconcileReport>;
   "config.promotion.collect": ConfigResult<PromotionEvidence>;
+  /** Same shape `setup jev` returns locally, including its `self_check`. */
+  "jev.provision.execute": JsonValue;
 }
 
 export const IPC_METHODS: readonly IpcMethod[] = [
@@ -372,6 +428,7 @@ export const IPC_METHODS: readonly IpcMethod[] = [
   "status.get",
   "cli.execute",
   "host.attach.execute",
+  "host.attach.probe_control",
   "maintenance.gc",
   "config.space.capture",
   "config.space.read_fields",
@@ -383,6 +440,7 @@ export const IPC_METHODS: readonly IpcMethod[] = [
   "config.trial.close",
   "config.trial.reconcile",
   "config.promotion.collect",
+  "jev.provision.execute",
 ];
 
 /**
@@ -433,6 +491,7 @@ export const IPC_METHOD_IDEMPOTENCY: Readonly<Record<IpcMethod, IpcIdempotencyPo
   "status.get": "forbidden",
   "cli.execute": "required",
   "host.attach.execute": "required",
+  "host.attach.probe_control": "forbidden",
   "maintenance.gc": "required",
   "config.space.capture": "forbidden",
   "config.space.read_fields": "forbidden",
@@ -444,6 +503,7 @@ export const IPC_METHOD_IDEMPOTENCY: Readonly<Record<IpcMethod, IpcIdempotencyPo
   "config.trial.close": "required",
   "config.trial.reconcile": "required",
   "config.promotion.collect": "forbidden",
+  "jev.provision.execute": "required",
 };
 
 const IPC_IDEMPOTENCY_KEY_PATTERN: RegExp = /^[A-Za-z0-9._:-]{8,128}$/;

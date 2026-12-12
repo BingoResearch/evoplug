@@ -14,12 +14,16 @@ import { fileURLToPath } from "node:url";
 import {
   loadHostRuntimeConfig,
   claimRuntimeLoad,
+  detectInteractiveHostSession,
+  isGenerationChild,
+  deliveryNotifyUser,
   handleHumanConfirmationCall,
   handleRuntimeCall,
   handleSessionConfirmationCall,
   nativeChooserFromHostContext,
   nativeReasonAskerFromHostContext,
   nativeConfirmerFromHostContext,
+  runEvoplugCommand,
   startHostRuntime,
   type HostRuntime,
   type HostRuntimeSubmitOutcome,
@@ -75,12 +79,43 @@ function jsonPayload(value: unknown): unknown {
 }
 
 export default async function evoplugStepRuntime(pi: any): Promise<void> {
+  if (isGenerationChild()) return;
   const paths = artifactPaths(import.meta.url);
   const root = paths.root;
   const releaseLoad = claimRuntimeLoad(paths.config);
   if (releaseLoad === null) return;
   const loaded = await loadHostRuntimeConfig(paths.config);
-  if (!loaded.ok) { releaseLoad(); return; }
+  if (!loaded.ok) {
+    if (typeof pi.registerCommand === "function") {
+      pi.registerCommand("evoplug", {
+        description: "EvoPlug runtime config is unavailable",
+        handler: async (_args: string, ctx: any): Promise<void> => {
+          ctx?.ui?.notify?.("EvoPlug: 运行时配置不可用，请重新运行 bin/evolve setup。", "error");
+        }
+      });
+    }
+    releaseLoad();
+    return;
+  }
+
+  if (typeof pi.registerCommand === "function") {
+    pi.registerCommand("evoplug", {
+      description: "EvoPlug: pending candidates, ask, Jev setup",
+      handler: async (args: string, ctx: any): Promise<void> => {
+        if (ctx === null || ctx === undefined || typeof ctx.ui?.input !== "function") {
+          return;
+        }
+        await runEvoplugCommand(args, {
+          config: loaded.config,
+          ui: {
+            input: (title: string, placeholder?: string) => ctx.ui.input(title, placeholder),
+            notify: (message: string, type?: "info" | "warning" | "error") =>
+              ctx.ui.notify(message, type)
+          }
+        });
+      }
+    });
+  }
 
   let runtime: HostRuntime | null = null;
   let activeContext: unknown = null;
@@ -135,18 +170,36 @@ export default async function evoplugStepRuntime(pi: any): Promise<void> {
     });
   };
 
-  const started = await startHostRuntime({
+  const startOptions = {
     config: loaded.config,
     hooks: {
       artifact_root: root,
       registration_hash: loaded.config.registration_hash,
       host_version: loaded.config.host_version ?? process.env["EVOPLUG_HOST_VERSION"] ?? "unknown",
+      interactive: detectInteractiveHostSession("step-code"),
       ephemeral: false,
       onCall
     }
-  });
-  if (!started.ok) { releaseLoad(); return; }
-  runtime = started.runtime;
+  } as const;
+  const started = await startHostRuntime(startOptions);
+  if (!started.ok) {
+    process.stderr.write(`evoplug runtime: start ${JSON.stringify(started.error)}\n`);
+  } else {
+    runtime = started.runtime;
+  }
+  let lastStartAttempt = Date.now();
+  let startInFlight: Promise<void> | null = null;
+  const retryStart = (): void => {
+    if (runtime !== null || startInFlight !== null) return;
+    const now = Date.now();
+    if (now - lastStartAttempt < 5_000) return;
+    lastStartAttempt = now;
+    startInFlight = startHostRuntime(startOptions).then((outcome) => {
+      if (outcome.ok) runtime = outcome.runtime;
+    }).catch(() => undefined).finally(() => {
+      startInFlight = null;
+    });
+  };
 
   const inflight = new Set<Promise<void>>();
   const track = (task: Promise<unknown>): Promise<unknown> => {
@@ -222,6 +275,10 @@ export default async function evoplugStepRuntime(pi: any): Promise<void> {
     ctx: unknown,
     force = false
   ): Promise<HostRuntimeSubmitOutcome | null> => {
+    if (runtime === null) {
+      retryStart();
+      return Promise.resolve(null);
+    }
     const sessionId = nativeSessionId(event, ctx);
     const receivedAt = Date.now();
     if (sessionId === undefined) {
@@ -368,6 +425,19 @@ export default async function evoplugStepRuntime(pi: any): Promise<void> {
         completed_at: Date.now()
       }
     });
+    // `prompt_reminder`: user-facing hint only; `call.content.text` stays the
+    // sole model-visible payload.
+    const notifyUser = deliveryNotifyUser(call);
+    if (notifyUser !== null) {
+      try {
+        (ctx as { ui?: { notify?: (message: string, type?: string) => void } } | null)?.ui?.notify?.(
+          notifyUser,
+          "info"
+        );
+      } catch {
+        // No notification surface; delivery is unaffected.
+      }
+    }
     return { message: { customType: "evoplug", content: call.content.text, display: false } };
   });
 }

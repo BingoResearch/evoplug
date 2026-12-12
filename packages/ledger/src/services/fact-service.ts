@@ -10,6 +10,7 @@ import type {
   VersionBinding,
 } from "@evoplug/core";
 import type {
+  ApplyArtifactChangeRequest,
   StateFactDraft,
   StateFactView,
   VerifyFactRequest,
@@ -27,6 +28,10 @@ import {
   validateVerifyFactRequest,
 } from "../facts/verify.js";
 import { recomputeTruthStateFromResults } from "../facts/aggregate.js";
+import {
+  planFactStaleness,
+  type ArtifactChangeCommitResult,
+} from "../facts/staleness.js";
 import { validateVersionBinding } from "../validation.js";
 import { commitStateRows, mapCommitOutcome, stateRowWrite } from "./commit.js";
 import { isSourceRef } from "../source-ref.js";
@@ -50,13 +55,15 @@ function reservationPolicyError<T>(): Result<T, ErrorEnvelope> {
 }
 
 /**
- * Fact write service: `recordFact` and `verifyFact` (DD-FND-074).
+ * Fact write service: `recordFact`, `verifyFact` and `applyArtifactChange`
+ * (DD-FND-074).
  *
  * `recordFact` writes one `state_fact` row. `verifyFact` freezes a `/2`
  * payload, appends one verification row and updates only the derived
  * `truth_state`, `verifier_ref` and `row_version` columns of the fact; the
  * creating binding F, `stale`, `stale_reason`, `artifact_version` and
- * `content_hash` are preserved byte-for-byte.
+ * `content_hash` are preserved byte-for-byte. `applyArtifactChange` flips the
+ * independent `stale` axis when a bound artifact version is superseded.
  */
 export class FactService {
   readonly #ports: LedgerPorts;
@@ -77,29 +84,172 @@ export class FactService {
     return ledgerOk(plan.value.view);
   }
 
-  async verifyFact(
-    request: VerifyFactRequest,
-  ): Promise<Result<VerifierRegistryView, ErrorEnvelope>> {
+  /**
+   * Write-side stale transition (DD-FND-074, design §3.2).
+   *
+   * Reads the facts visible under the request binding, plans which ones the
+   * artifact-change trigger invalidates, and commits every after-image through
+   * the journal-backed state-row port. No SQLite write bypasses the journal.
+   *
+   * Idempotency comes from the operation itself: an already `stale=1` fact is
+   * skipped, so replaying the same trigger commits no second transition and
+   * leaves `row_version` untouched.
+   */
+  async applyArtifactChange(
+    request: ApplyArtifactChangeRequest,
+  ): Promise<Result<ArtifactChangeCommitResult, ErrorEnvelope>> {
     const bindingResult = validateVersionBinding(request.binding);
     if (!bindingResult.ok) return bindingResult;
+    if (
+      request.cause !== "artifact_write" &&
+      request.cause !== "branch_switch" &&
+      request.cause !== "test_executed"
+    ) {
+      return schemaError<ArtifactChangeCommitResult>("cause", "closed_enum");
+    }
+    if (request.trigger_event_id.length === 0) {
+      return schemaError<ArtifactChangeCommitResult>("trigger_event_id", "non_empty");
+    }
+    const seenSubjects = new Set<string>();
+    for (const entry of request.observed) {
+      if (entry.subject.length === 0) {
+        return schemaError<ArtifactChangeCommitResult>("observed.subject", "non_empty");
+      }
+      if (entry.subject.includes("\u0000")) {
+        return schemaError<ArtifactChangeCommitResult>("observed.subject", "no_nul");
+      }
+      if (seenSubjects.has(entry.subject)) {
+        return schemaError<ArtifactChangeCommitResult>("observed.subject", "unique");
+      }
+      seenSubjects.add(entry.subject);
+    }
 
-    const query = {
+    const rows = await this.#ports.projection.listFactRows({
       task_id: request.binding.task_id,
       branch_id: request.binding.branch_id,
       watermark: request.binding.watermark,
+    });
+    if (!rows.ok) return rows;
+
+    const plan = planFactStaleness({
+      trigger_event_id: request.trigger_event_id,
+      cause: request.cause,
+      observed: request.observed,
+      facts: rows.value,
+    });
+    if (plan.transitions.length === 0) {
+      return ledgerOk({
+        transitions: plan.transitions,
+        coverage_gaps: plan.coverage_gaps,
+        unchanged_fact_ids: plan.unchanged_fact_ids,
+        committed_batches: 0,
+      });
+    }
+
+    // A state-row batch must share one six-field binding, while every fact
+    // keeps its own creation binding F. Group the after-images by F and commit
+    // one journal frame per distinct binding.
+    const groups = new Map<
+      string,
+      { readonly binding: VersionBinding; readonly rows: StateFactStateRow[] }
+    >();
+    for (const transition of plan.transitions) {
+      const row = transition.row;
+      const binding: VersionBinding = {
+        task_id: row.task_id,
+        branch_id: row.branch_id,
+        input_epoch: row.input_epoch,
+        goal_version: row.goal_version,
+        config_version: row.config_version,
+        watermark: row.watermark,
+      };
+      const key = canonicalJsonText(binding as never);
+      const group = groups.get(key);
+      if (group === undefined) {
+        groups.set(key, { binding, rows: [row] });
+      } else {
+        group.rows.push(row);
+      }
+    }
+
+    let committed = 0;
+    for (const group of groups.values()) {
+      const commit = await commitStateRows(
+        this.#ports,
+        group.binding,
+        group.rows.map((row) =>
+          stateRowWrite("rsi.state_fact_row/1", "update", stateFactRowJson(row)),
+        ),
+      );
+      if (!commit.ok) return commit;
+      committed += 1;
+    }
+
+    return ledgerOk({
+      transitions: plan.transitions,
+      coverage_gaps: plan.coverage_gaps,
+      unchanged_fact_ids: plan.unchanged_fact_ids,
+      committed_batches: committed,
+    });
+  }
+
+  async verifyFact(
+    request: VerifyFactRequest,
+  ): Promise<Result<VerifierRegistryView, ErrorEnvelope>> {
+    const scopePort = this.#ports.current_scope;
+    const scopedResult =
+      scopePort === undefined
+        ? null
+        : await scopePort.read({
+            task_id: request.binding.task_id,
+            branch_id: request.binding.branch_id,
+          });
+    if (scopedResult !== null && !scopedResult.ok) return scopedResult;
+    const scoped = scopedResult?.value ?? null;
+    if (scoped !== null) {
+      const scopedBinding = validateVersionBinding(scoped);
+      if (!scopedBinding.ok) return scopedBinding;
+      if (
+        scoped.task_id !== request.binding.task_id ||
+        scoped.branch_id !== request.binding.branch_id ||
+        scoped.input_epoch !== request.binding.input_epoch ||
+        scoped.goal_version !== request.binding.goal_version ||
+        scoped.config_version !== request.binding.config_version
+      ) {
+        return ledgerFailure<VerifierRegistryView>({
+          code: "E_VERSION_BINDING",
+          category: "version",
+          details: {
+            kind: "version",
+            expected: "current_scope",
+            actual: JSON.stringify(scoped),
+          },
+          stage: "binding",
+        });
+      }
+    } else {
+      const bindingResult = validateVersionBinding(request.binding);
+      if (!bindingResult.ok) return bindingResult;
+    }
+
+    const effectiveBinding = scoped ?? request.binding;
+    const query = {
+      task_id: effectiveBinding.task_id,
+      branch_id: effectiveBinding.branch_id,
+      watermark: effectiveBinding.watermark,
     };
     const [factRows, verificationRows, session, branch, receipt] = await Promise.all([
       this.#ports.projection.listFactRows(query),
       this.#ports.projection.listFactVerificationRows(query),
       this.#ports.identity.getSession(request.session_id),
-      this.#ports.identity.getBranch(request.binding.branch_id),
-      this.#ports.identity.getReceiptSeq(),
+      this.#ports.identity.getBranch(effectiveBinding.branch_id),
+      scoped === null ? this.#ports.identity.getReceiptSeq() : Promise.resolve(null),
     ]);
     if (!factRows.ok) return factRows;
     if (!verificationRows.ok) return verificationRows;
     if (!session.ok) return session;
     if (!branch.ok) return branch;
-    if (!receipt.ok) return receipt;
+    if (receipt !== null && !receipt.ok) return receipt;
 
     const fact = factRows.value.find((row) => row.fact_id === request.fact_id);
     if (fact === undefined) {
@@ -131,42 +281,51 @@ export class FactService {
       });
     }
 
-    const currentBinding: VersionBinding = {
-      task_id: branch.value.task_id,
-      branch_id: branch.value.branch_id,
-      input_epoch: branch.value.current_input_epoch,
-      goal_version: branch.value.current_goal_version,
-      config_version: branch.value.current_config_version,
-      watermark: receipt.value,
-    };
+    const currentBinding: VersionBinding =
+      scoped !== null
+        ? scoped
+        : {
+            task_id: branch.value.task_id,
+            branch_id: branch.value.branch_id,
+            input_epoch: branch.value.current_input_epoch,
+            goal_version: branch.value.current_goal_version,
+            config_version: branch.value.current_config_version,
+            watermark: receipt !== null && receipt.ok ? receipt.value : 0,
+          };
+    const currentReceiptSeq =
+      scoped !== null ? scoped.watermark : receipt !== null && receipt.ok ? receipt.value : 0;
+    const effectiveRequest: VerifyFactRequest =
+      scoped === null ? request : { ...request, binding: scoped };
 
-    const validated = validateVerifyFactRequest(request, {
+    const validated = validateVerifyFactRequest(effectiveRequest, {
       fact,
       current_binding: currentBinding,
-      current_receipt_seq: receipt.value,
+      current_receipt_seq: currentReceiptSeq,
       session_branch_id: session.value?.current_branch_id ?? null,
     });
     if (!validated.ok) return validated;
 
-    const trigger = await this.#ports.events.getEvent(request.trigger_event_id);
+    const trigger = await this.#ports.events.getEvent(effectiveRequest.trigger_event_id);
     if (!trigger.ok) return trigger;
     if (trigger.value === null) return triggerLineageError();
     if (
-      trigger.value.task_id !== request.binding.task_id ||
-      trigger.value.branch_id !== request.binding.branch_id
+      trigger.value.task_id !== effectiveRequest.binding.task_id ||
+      trigger.value.branch_id !== effectiveRequest.binding.branch_id
     ) {
       return triggerLineageError();
     }
 
-    const reservations = await this.#checkReservations(request);
+    const reservations = await this.#checkReservations(effectiveRequest);
     if (!reservations.ok) return reservations;
 
     const existingRows = verificationRows.value.filter(
-      (row) => row.fact_id === request.fact_id && row.verifier_ref === request.verifier_ref,
+      (row) =>
+        row.fact_id === effectiveRequest.fact_id &&
+        row.verifier_ref === effectiveRequest.verifier_ref,
     );
     const existing = existingRows[0] ?? null;
 
-    const payload = buildVerificationPayload(request, {
+    const payload = buildVerificationPayload(effectiveRequest, {
       verification_binding: currentBinding,
       producer_ref: fact.producer_ref,
       status: "valid",
@@ -196,7 +355,7 @@ export class FactService {
           category: "conflict",
           details: {
             kind: "idempotency",
-            key: request.fact_id + "\u0000" + request.verifier_ref,
+            key: effectiveRequest.fact_id + "\u0000" + effectiveRequest.verifier_ref,
             existing_hash: existing === null ? payload.content_hash : existing.content_hash,
             incoming_hash: payload.content_hash,
           },
@@ -211,14 +370,14 @@ export class FactService {
       }
       return ledgerOk(this.#verifierView(existing, payload.verification_binding));
     }
-    if (fact.row_version !== request.expected_row_version) {
+    if (fact.row_version !== effectiveRequest.expected_row_version) {
       return ledgerFailure<VerifierRegistryView>(
         {
           code: "E_STALE_VERSION",
           category: "conflict",
           details: {
             kind: "version",
-            expected: String(request.expected_row_version),
+            expected: String(effectiveRequest.expected_row_version),
             actual: String(fact.row_version),
           },
           stage: "persist",
@@ -247,7 +406,7 @@ export class FactService {
 
     const derivedTruth = recomputeTruthStateFromResults([
       ...existingRows.map((row) => ({ status: row.status, result: row.result })),
-      { status: "valid", result: request.result },
+      { status: "valid", result: effectiveRequest.result },
     ]);
 
     const stateFactAfter: StateFactStateRow = {
@@ -255,7 +414,7 @@ export class FactService {
       truth_state: derivedTruth,
       verifier_ref:
         derivedTruth === "contradicted" || derivedTruth === "verified"
-          ? request.verifier_ref
+          ? effectiveRequest.verifier_ref
           : fact.verifier_ref,
       row_version: fact.row_version + 1,
     };
@@ -265,10 +424,11 @@ export class FactService {
       payload,
       state_fact_after: stateFactRowJson(stateFactAfter),
       fact_verification_row: factVerificationRowJson(verificationRow),
-      fact_id: request.fact_id,
-      verifier_ref: request.verifier_ref,
+      fact_id: effectiveRequest.fact_id,
+      verifier_ref: effectiveRequest.verifier_ref,
       event_id: eventId,
-      trigger_event_id: request.trigger_event_id,
+      trigger_event_id: effectiveRequest.trigger_event_id,
+      expected_row_version: effectiveRequest.expected_row_version,
     };
     const outcome = await this.#ports.verificationCommit.commitVerification(commitInput);
     const mapped = mapCommitOutcome(outcome);

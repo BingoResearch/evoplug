@@ -97,6 +97,7 @@ export function buildStateFactView(
     truth_state: derivedTruth,
     stale: row.stale === 1,
     stale_reason: row.stale_reason,
+    stale_trigger_event_id: row.stale_trigger_event_id ?? null,
     source_ref: row.source_ref,
     producer_ref: row.producer_ref,
     verifier_ref: verifierRef,

@@ -802,6 +802,12 @@
           "name": "row_version",
           "nullable": false,
           "type": "number"
+        },
+        {
+          "json_text": false,
+          "name": "stale_trigger_event_id",
+          "nullable": true,
+          "type": "string"
         }
       ],
       "derived_reducer": null,
@@ -5321,5 +5327,5 @@
     }
   ],
   "schema_version": "rsi.state_row_registry/1",
-  "source_hash": "sha256:0af6c327bb02e67dd8ca6e6e62a23afddb23e6b0da22711842a3c65e60d10f82"
+  "source_hash": "sha256:6f2f6a486dd1856620a5d669a185406ee7764f95775478166dee30263348c32f"
 }

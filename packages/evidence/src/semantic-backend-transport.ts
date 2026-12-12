@@ -227,13 +227,62 @@ function openRouterPrompt(adapter: JevTypedAdapterRequest): string {
   ].join("\n");
 }
 
-function openRouterRequestBody(adapter: JevTypedAdapterRequest, maxTokens: number): unknown {
+const JUDGE_SYSTEM_PROMPT = "You are a bounded semantic judge. Follow the output contract exactly.";
+
+/**
+ * The envelope follows the persisted route path: `/chat/completions` speaks
+ * the OpenAI chat shape (system as the first message), every other provider
+ * route speaks Anthropic Messages.
+ */
+function openRouterRequestBody(
+  adapter: JevTypedAdapterRequest,
+  maxTokens: number,
+  route: string
+): unknown {
+  if (route.endsWith("/chat/completions")) {
+    return {
+      model: adapter.model,
+      max_tokens: maxTokens,
+      messages: [
+        { role: "system", content: JUDGE_SYSTEM_PROMPT },
+        { role: "user", content: openRouterPrompt(adapter) }
+      ]
+    };
+  }
   return {
     model: adapter.model,
     max_tokens: maxTokens,
-    system: "You are a bounded semantic judge. Follow the output contract exactly.",
+    system: JUDGE_SYSTEM_PROMPT,
     messages: [{ role: "user", content: openRouterPrompt(adapter) }]
   };
+}
+
+function isOpenRouterHost(baseUrl: string): boolean {
+  try {
+    const host = new URL(baseUrl).hostname.toLowerCase();
+    return host === "openrouter.ai" || host.endsWith(".openrouter.ai");
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * `/messages` is Anthropic-native: non-OpenRouter hosts get `x-api-key` plus
+ * `anthropic-version`. OpenRouter keeps `Authorization: Bearer` because its
+ * `x-api-key` path does not accept access tokens.
+ */
+function requestHeaders(
+  profile: { readonly base_url: string; readonly route: string; readonly provider: string },
+  authorization: string
+): Record<string, string> {
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  if (profile.route.endsWith("/messages") && !isOpenRouterHost(profile.base_url)) {
+    headers["x-api-key"] = authorization.replace(/^Bearer\s+/iu, "");
+    headers["anthropic-version"] = "2023-06-01";
+  } else {
+    headers["authorization"] = authorization;
+  }
+  return headers;
 }
 
 function textFromAnthropicResponse(value: unknown): string | null {
@@ -249,6 +298,16 @@ function textFromAnthropicResponse(value: unknown): string | null {
   return chunks.length === 0 ? null : chunks.join("\n");
 }
 
+function textFromChatResponse(value: unknown): string | null {
+  const response = asRecord(value);
+  if (response === null || !Array.isArray(response["choices"]) || response["choices"].length === 0) {
+    return null;
+  }
+  const message = asRecord(asRecord(response["choices"][0])?.["message"]);
+  const content = message?.["content"];
+  return typeof content === "string" && content.length > 0 ? content : null;
+}
+
 function parseModelJson(text: string): Record<string, unknown> | null {
   const trimmed = text.trim();
   const fenced = trimmed.match(/^```(?:json)?\\s*([\\s\\S]*?)\\s*```$/i);
@@ -260,10 +319,11 @@ function parseModelJson(text: string): Record<string, unknown> | null {
   }
 }
 
-function openRouterWire(value: unknown): Record<string, unknown> | null {
+function openRouterWire(value: unknown, route: string): Record<string, unknown> | null {
   const response = asRecord(value);
   if (response === null || typeof response["model"] !== "string") return null;
-  const text = textFromAnthropicResponse(value);
+  const chat = route.endsWith("/chat/completions");
+  const text = chat ? textFromChatResponse(value) : textFromAnthropicResponse(value);
   if (text === null) return null;
   const modelOutput = parseModelJson(text);
   const answers = modelOutput?.["answers"];
@@ -271,8 +331,10 @@ function openRouterWire(value: unknown): Record<string, unknown> | null {
   const usageRecord = asRecord(response["usage"]);
   const usage: Record<string, unknown> = {};
   if (usageRecord !== null) {
-    if (typeof usageRecord["input_tokens"] === "number") usage["input_tokens"] = usageRecord["input_tokens"];
-    if (typeof usageRecord["output_tokens"] === "number") usage["output_tokens"] = usageRecord["output_tokens"];
+    const input = chat ? usageRecord["prompt_tokens"] : usageRecord["input_tokens"];
+    const output = chat ? usageRecord["completion_tokens"] : usageRecord["output_tokens"];
+    if (typeof input === "number") usage["input_tokens"] = input;
+    if (typeof output === "number") usage["output_tokens"] = output;
     // OpenRouter's cost unit is provider-specific here; do not infer micros.
     usage["cost_status"] = "unknown";
   }
@@ -312,7 +374,8 @@ export function createSemanticBackendTransport(
           options.profile.provider === "openrouter"
             ? openRouterRequestBody(
                 adapter,
-                Math.max(1, Math.min(options.profile.limits.question_max_tokens ?? 2048, 4096))
+                Math.max(1, Math.min(options.profile.limits.question_max_tokens ?? 2048, 4096)),
+                options.profile.route
               )
             : providerBody(adapter);
         body = asJsonBytes(providerRequest);
@@ -337,10 +400,7 @@ export function createSemanticBackendTransport(
         const response = await options.http.request({
           url,
           method: "POST",
-          headers: {
-            "content-type": "application/json",
-            authorization: authorization.authorization_header
-          },
+          headers: requestHeaders(options.profile, authorization.authorization_header),
           body,
           signal: controller.signal
         });
@@ -350,7 +410,7 @@ export function createSemanticBackendTransport(
           return { status: "transport_error", error_code: "E_RESPONSE_LIMIT_OR_JSON", retryable: false, received_at: receivedAt() };
         }
         if (options.profile.provider === "openrouter" && response.status >= 200 && response.status < 300) {
-          const wire = openRouterWire(parsed);
+          const wire = openRouterWire(parsed, options.profile.route);
           if (wire === null) {
             return {
               status: "transport_error",

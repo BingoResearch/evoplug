@@ -15,6 +15,8 @@ import type {
   EvdIndexLoadError,
   EvidenceIndexSnapshotLoader,
   FrozenSourceExpectationPort,
+  QpIssueIdentityLookupPort,
+  QpPriorPlanReadPort,
   ReviewHandoffReadPort,
   SourceCheckPort
 } from "./ports.js";
@@ -42,6 +44,10 @@ interface CreateQuestionPlannerCommand {
    * is not durable.
    */
   routes?: JudgmentRouteStore;
+  /** Durable prior-plan reader used by the supersede postcondition. */
+  prior_plans?: QpPriorPlanReadPort;
+  /** Durable issue identity lookup used by discovery. */
+  issue_identity?: QpIssueIdentityLookupPort;
   signal?: AbortSignal;
 }
 
@@ -160,7 +166,9 @@ export async function createQuestionPlanner(
     sources: cmd.sources ?? unavailableSourceCheck,
     aggregates: cmd.aggregates ?? unavailableAggregates,
     handoffs: cmd.handoffs ?? unavailableHandoffs,
-    ...(cmd.routes === undefined ? {} : { routes: cmd.routes })
+    ...(cmd.routes === undefined ? {} : { routes: cmd.routes }),
+    ...(cmd.prior_plans === undefined ? {} : { prior_plans: cmd.prior_plans }),
+    ...(cmd.issue_identity === undefined ? {} : { issue_identity: cmd.issue_identity })
   };
   return { status: "ok", planner: instantiateQuestionPlanner(deps) };
 }

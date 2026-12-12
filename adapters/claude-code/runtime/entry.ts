@@ -14,16 +14,19 @@ import type { JsonValue } from "@evoplug/core";
 
 import {
   detectInteractiveHostSession,
+  deliveryNotifyUser,
   handleHumanConfirmationCall,
   handleRuntimeCall,
+  isGenerationChild,
   loadHostRuntimeConfig,
+  runEvoplugCommandArgv,
   runMcpConfirmServer,
   startHostRuntime,
   type HostRuntime,
   type RuntimeCall
 } from "@evoplug/host-runtime";
 
-import { CLAUDE_CONFIRM_SPEC, CLAUDE_MCP_CONFIRM_FLAG } from "./confirm.js";
+import { CLAUDE_COMMAND_FLAG, CLAUDE_CONFIRM_SPEC, CLAUDE_MCP_CONFIRM_FLAG } from "./confirm.js";
 import { claimHookOccurrence, deriveHookEventId } from "../src/hook-identity.js";
 
 function artifactPaths(metaUrl: string): { root: string; config: string } {
@@ -42,6 +45,10 @@ async function readStdin(): Promise<string> {
 }
 
 async function main(): Promise<void> {
+  if (isGenerationChild()) {
+    process.stdout.write(JSON.stringify({}) + "\n");
+    return;
+  }
   const paths = artifactPaths(import.meta.url);
   // The host also launches this same bundle as its stdio MCP confirmation
   // server (appendix K.2). That mode owns stdin for JSON-RPC, so it must run
@@ -59,6 +66,19 @@ async function main(): Promise<void> {
     }
     return;
   }
+  // `/evoplug` runs the same bundle with `--command`. The command files use it
+  // for the read-only subcommands; `ask` is the only one that writes, and the
+  // key never travels through this path.
+  const commandIndex = process.argv.indexOf(CLAUDE_COMMAND_FLAG);
+  if (commandIndex >= 0) {
+    const argv = process.argv.slice(commandIndex + 1);
+    const loaded = await loadHostRuntimeConfig(paths.config);
+    const text = loaded.ok
+      ? await runEvoplugCommandArgv(argv, loaded.config)
+      : "EvoPlug: runtime config unavailable.";
+    process.stdout.write(`${text}\n`);
+    return;
+  }
   const raw = await readStdin();
   let payload: Record<string, JsonValue> = {};
   try {
@@ -74,6 +94,11 @@ async function main(): Promise<void> {
   }
   const sessionId = typeof payload["session_id"] === "string" ? payload["session_id"] : null;
   const eventName = typeof payload["hook_event_name"] === "string" ? payload["hook_event_name"] : "unknown";
+  // Attach writes the version read from `claude --version`; the environment
+  // fallback covers direct hook runs. A missing read stays `unknown` and is
+  // never replaced by the design-time manifest pin (design A.2).
+  const hostVersion =
+    loaded.config.host_version ?? process.env["EVOPLUG_HOST_VERSION"] ?? "unknown";
   const configuredPollWait = Number(process.env["EVOPLUG_HOST_RUNTIME_POLL_WAIT_MS"] ?? "NaN");
   const pollWaitMaxMs = Number.isSafeInteger(configuredPollWait) && configuredPollWait >= 0
     ? configuredPollWait
@@ -89,7 +114,10 @@ async function main(): Promise<void> {
     hooks: {
       artifact_root: root,
       registration_hash: loaded.config.registration_hash,
-      host_version: loaded.config.host_version ?? process.env["EVOPLUG_HOST_VERSION"] ?? "unknown",
+      host_version: hostVersion,
+      // A hook child cannot render a dialog itself; its MCP confirmation
+      // server can. The process-level TUI signal is the ready-mode fallback.
+      interactive: detectInteractiveHostSession("claude-code"),
       // Appendix L.1: this process exits after one hook event, but the session
       // is a real host session, not a kernel probe. The instance key is the
       // host payload's session id so the kernel records the native session id
@@ -174,7 +202,8 @@ async function main(): Promise<void> {
     },
     {
       ...(typedByHost ? { ...payload, __evoplug_typed_user: "interactive_tui" } : payload),
-      __evoplug_event_occurred_at: occurredAt
+      __evoplug_event_occurred_at: occurredAt,
+      __evoplug_host_version: hostVersion
     },
     Date.now()
   );
@@ -193,9 +222,13 @@ async function main(): Promise<void> {
         completed_at: Date.now()
       }
     });
+    const notifyUser = deliveryNotifyUser(call);
     process.stdout.write(
       JSON.stringify({
-        hookSpecificOutput: { hookEventName: eventName, additionalContext: call.content.text }
+        hookSpecificOutput: { hookEventName: eventName, additionalContext: call.content.text },
+        // Claude renders `systemMessage` to the user; `additionalContext` is
+        // the only model-visible field here.
+        ...(notifyUser === null ? {} : { systemMessage: notifyUser })
       }) + "\n"
     );
   } else {

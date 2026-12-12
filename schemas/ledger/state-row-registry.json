@@ -594,6 +594,12 @@
         {
           "name": "row_version",
           "type": "number"
+        },
+        {
+          "name": "stale_trigger_event_id",
+          "type": "string",
+          "nullable": true,
+          "optional": true
         }
       ]
     },

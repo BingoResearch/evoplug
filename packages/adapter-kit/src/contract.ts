@@ -413,6 +413,8 @@ export interface PendingInspectResult {
 
 export interface HostDeliveryRequest {
   readonly delivery_id: string;
+  /** Optional host-UI notice shown alongside an injected reminder. */
+  readonly notify_user?: string;
   readonly trigger_event_id?: Id<"trg">;
   readonly host_binding: HostEventBinding;
   readonly boundary_event_ref: SourceRef;
@@ -538,12 +540,16 @@ export type NormalizedHostEventPayload =
       readonly parent_tool_call_id?: string;
       readonly tool_name: string;
       readonly arguments_ref: SourceRef;
+      /** Host-reported working directory; null when the host did not send one. */
+      readonly cwd: string | null;
     }
   | {
       readonly kind: "tool.result";
       readonly tool_call_id: string;
       readonly status: "ok" | "error" | "unknown";
       readonly text_ref: SourceRef;
+      /** Host-reported raw exit code; null when the host did not send one. */
+      readonly exit_code: number | null;
     }
   | {
       readonly kind: "host.boundary";

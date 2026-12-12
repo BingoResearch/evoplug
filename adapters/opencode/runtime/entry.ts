@@ -20,6 +20,9 @@ import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
+  createRuntimeStarter,
+  deliveryNotifyUser,
+  isGenerationChild,
   loadHostRuntimeConfig,
   handleHumanConfirmationCall,
   handleRuntimeCall,
@@ -155,6 +158,7 @@ function projectDelivery(output: any, text: string): boolean {
 }
 
 export async function evoplugOpenCodePlugin(_input: any): Promise<Record<string, unknown>> {
+  if (isGenerationChild()) return {};
   const paths = artifactPaths(import.meta.url);
   const root = paths.root;
   // OpenCode 2.1.4 loads both `<config>/opencode/plugin` and the mirrored
@@ -205,89 +209,93 @@ export async function evoplugOpenCodePlugin(_input: any): Promise<Record<string,
       ? (prompt: { title: string; message: string; signal: AbortSignal }) => tuiBridge.confirm(prompt)
       : nativeConfirmerFromHostContext(_input);
   const holder: { current: HostRuntime | null } = { current: null };
-  const runtimePromise: Promise<HostRuntime | null> = startHostRuntime({
-    config: loaded.config,
-    hooks: {
-      artifact_root: root,
-      registration_hash: loaded.config.registration_hash,
-      host_version: loaded.config.host_version ?? process.env["EVOPLUG_HOST_VERSION"] ?? "unknown",
-      ephemeral: false,
-      ...(tuiHeartbeat === null ? {} : { pid: tuiHeartbeat.pid }),
-      onError: (error) => {
-        if (process.env["EVOPLUG_OPENCODE_RUNTIME_DEBUG"] !== "1") return;
-        const detail = (error as { details?: unknown }).details;
-        process.stderr.write(
-          `evoplug_runtime_error ${error.code} ${JSON.stringify(detail ?? null).slice(0, 600)}\n`
-        );
-      },
-      onCall: async (call: RuntimeCall) => {
-        const active = holder.current;
-        if (active === null) return;
-        try {
-          // The TUI plugin context exposes `ui.dialog.confirm`; the service
-          // plugin context does not, so the confirmation honestly reports
-          // `unsupported` there.
-          // Appendix O.1: the server plugin is headless. When attach installed
-          // the TUI companion, the dialog is rendered there and the answer
-          // returns through this plugin's runtime result call.
-          if (call.kind === "probe" && call.request.probe_action === "confirm_human_event") {
-            await handleHumanConfirmationCall(active, call, {
+  // Resident runtime with the same retry shape as the Pi family: a failed
+  // kernel launch or connect is retried from a later hook (at most every 5 s)
+  // instead of leaving the whole host session without a runtime.
+  const starter = createRuntimeStarter(async () => {
+    const started = await startHostRuntime({
+      config: loaded.config,
+      hooks: {
+        artifact_root: root,
+        registration_hash: loaded.config.registration_hash,
+        host_version: loaded.config.host_version ?? process.env["EVOPLUG_HOST_VERSION"] ?? "unknown",
+        interactive: inInteractiveSession(),
+        ephemeral: false,
+        ...(tuiHeartbeat === null ? {} : { pid: tuiHeartbeat.pid }),
+        onError: (error) => {
+          if (process.env["EVOPLUG_OPENCODE_RUNTIME_DEBUG"] !== "1") return;
+          const detail = (error as { details?: unknown }).details;
+          process.stderr.write(
+            `evoplug_runtime_error ${error.code} ${JSON.stringify(detail ?? null).slice(0, 600)}\n`
+          );
+        },
+        onCall: async (call: RuntimeCall) => {
+          const active = holder.current;
+          if (active === null) return;
+          try {
+            // The TUI plugin context exposes `ui.dialog.confirm`; the service
+            // plugin context does not, so the confirmation honestly reports
+            // `unsupported` there.
+            // Appendix O.1: the server plugin is headless. When attach installed
+            // the TUI companion, the dialog is rendered there and the answer
+            // returns through this plugin's runtime result call.
+            if (call.kind === "probe" && call.request.probe_action === "confirm_human_event") {
+              await handleHumanConfirmationCall(active, call, {
+                carrier_event: "session.prompt",
+                observed_at: Date.now(),
+                confirm_native: confirmNative
+              });
+              return;
+            }
+            if (
+              call.kind === "probe" &&
+              (call.request.probe_action === "confirm_human_setup" ||
+                call.request.probe_action === "confirm_candidate")
+            ) {
+              // The TUI companion renders the dialog; without it the answer is
+              // `unsupported`, which the kernel does not count as an ask, so a
+              // later prompt can arm the same candidate again.
+              const timeout = call.deadline_ms;
+              const withTimeout = <T extends { title: string; message: string }>(prompt: T) => ({
+                ...prompt,
+                signal: AbortSignal.timeout(timeout)
+              });
+              await handleSessionConfirmationCall(active, call, {
+                observed_at: Date.now(),
+                confirm_native:
+                  confirmNative === null
+                    ? null
+                    : (prompt) => confirmNative(withTimeout(prompt)),
+                choose_native:
+                  tuiBridge !== null ? (prompt) => tuiBridge.choose(withTimeout(prompt)) : null,
+                ...(tuiBridge === null ? {} : { mechanism: "opencode_tui_dialog" })
+              });
+              return;
+            }
+            const handled = await handleRuntimeCall(active, call, {
+              artifact_root: root,
               carrier_event: "session.prompt",
               observed_at: Date.now(),
-              confirm_native: confirmNative
+              host_observation: () => null
             });
-            return;
-          }
-          if (
-            call.kind === "probe" &&
-            (call.request.probe_action === "confirm_human_setup" ||
-              call.request.probe_action === "confirm_candidate")
-          ) {
-            // The TUI companion renders the dialog; without it the answer is
-            // `unsupported`, which the kernel does not count as an ask, so a
-            // later prompt can arm the same candidate again.
-            const timeout = call.deadline_ms;
-            const withTimeout = <T extends { title: string; message: string }>(prompt: T) => ({
-              ...prompt,
-              signal: AbortSignal.timeout(timeout)
-            });
-            await handleSessionConfirmationCall(active, call, {
-              observed_at: Date.now(),
-              confirm_native:
-                confirmNative === null
-                  ? null
-                  : (prompt) => confirmNative(withTimeout(prompt)),
-              choose_native:
-                tuiBridge !== null ? (prompt) => tuiBridge.choose(withTimeout(prompt)) : null,
-              ...(tuiBridge === null ? {} : { mechanism: "opencode_tui_dialog" })
-            });
-            return;
-          }
-          const handled = await handleRuntimeCall(active, call, {
-            artifact_root: root,
-            carrier_event: "session.prompt",
-            observed_at: Date.now(),
-            host_observation: () => null
-          });
-          if (!handled.handled && process.env["EVOPLUG_OPENCODE_RUNTIME_DEBUG"] === "1") {
-            process.stderr.write(`evoplug_runtime_call_unhandled ${call.kind}\n`);
-          }
-        } catch (error) {
-          if (process.env["EVOPLUG_OPENCODE_RUNTIME_DEBUG"] === "1") {
-            process.stderr.write(
-              `evoplug_runtime_call_threw ${call.kind} ${error instanceof Error ? error.message : String(error)}\n`.slice(0, 800)
-            );
+            if (!handled.handled && process.env["EVOPLUG_OPENCODE_RUNTIME_DEBUG"] === "1") {
+              process.stderr.write(`evoplug_runtime_call_unhandled ${call.kind}\n`);
+            }
+          } catch (error) {
+            if (process.env["EVOPLUG_OPENCODE_RUNTIME_DEBUG"] === "1") {
+              process.stderr.write(
+                `evoplug_runtime_call_threw ${call.kind} ${error instanceof Error ? error.message : String(error)}\n`.slice(0, 800)
+              );
+            }
           }
         }
       }
-    }
-  })
-    .then((started) => {
-      if (!started.ok) return null;
-      holder.current = started.runtime;
-      return started.runtime;
-    })
-    .catch(() => null);
+    });
+    if (!started.ok) return null;
+    holder.current = started.runtime;
+    return started.runtime;
+  });
+  void starter.get();
 
   /**
    * The latest `session.prompt` boundary per native session. The messages
@@ -307,7 +315,7 @@ export async function evoplugOpenCodePlugin(_input: any): Promise<Record<string,
     payload: Record<string, unknown>,
     native: Record<string, string> = {}
   ): Promise<HostRuntimeSubmitOutcome | null> => {
-    const runtime = await runtimePromise;
+    const runtime = await starter.get();
     if (runtime === null) return null;
     try {
       return await runtime.submitHostEvent(event, native, payload as never, Date.now());
@@ -405,7 +413,7 @@ export async function evoplugOpenCodePlugin(_input: any): Promise<Record<string,
       await submit("session.compaction", record, nativeIds(hookInput));
     },
     "experimental.chat.messages.transform": async (hookInput: any, hookOutput: any) => {
-      const runtime = await runtimePromise;
+      const runtime = await starter.get();
       // The delivery bridge stores the *trigger* event (the prompt) as the
       // boundary, so the poll must ask for `session.prompt` with that prompt's
       // receipt key. A different projected user message means this request
@@ -455,6 +463,15 @@ export async function evoplugOpenCodePlugin(_input: any): Promise<Record<string,
             completed_at: Date.now()
           }
         });
+        // `prompt_reminder`: the TUI toast is the user-facing surface. The
+        // injected text is only `call.content.text`.
+        const notifyUser = deliveryNotifyUser(call);
+        if (notifyUser !== null) {
+          const shown = tuiBridge?.notify({ title: "EvoPlug", message: notifyUser }) ?? false;
+          if (!shown && process.env["EVOPLUG_OPENCODE_RUNTIME_DEBUG"] === "1") {
+            process.stderr.write(`evoplug_prompt_reminder ${notifyUser}\n`);
+          }
+        }
         return;
       }
     }
@@ -489,6 +506,7 @@ interface OpenCodePluginDefinition {
 const openCodePluginDefinition: OpenCodePluginDefinition = {
   id: "evoplug",
   async setup(ctx: OpenCodePluginSetupContext): Promise<void> {
+    if (isGenerationChild()) return;
     const debug = (line: string): void => {
       if (process.env["EVOPLUG_OPENCODE_RUNTIME_DEBUG"] !== "1") return;
       const home = process.env["EVOPLUG_HOME"];
@@ -531,8 +549,17 @@ const openCodePluginDefinition: OpenCodePluginDefinition = {
     // V2 registrations return promises. Awaiting them deadlocks under the
     // TUI-managed service (the registration only settles after setup
     // returns), so each rejection is logged instead of escaping unhandled.
-    const register = (label: string, registration: Promise<unknown>): void => {
-      void registration.catch((error) => {
+    // The 2.1.4 typings describe the return as `unknown`; a host that returns
+    // a plain value is still accepted.
+    const register = (label: string, registration: unknown): void => {
+      if (
+        registration === null ||
+        typeof registration !== "object" ||
+        typeof (registration as { catch?: unknown }).catch !== "function"
+      ) {
+        return;
+      }
+      void (registration as Promise<unknown>).catch((error) => {
         debug(
           `hook_register_failed ${label} ${error instanceof Error ? error.message : String(error)}`
         );
@@ -567,13 +594,13 @@ const openCodePluginDefinition: OpenCodePluginDefinition = {
     }));
     // 2.x splits the one v1 message transform into per-call-site hooks. The
     // delivery must reach ordinary calls and the auxiliary generation paths.
-    for (const name of ["context", "generate", "title"]) {
-      register(name, session.hook(name, async (event: any) => {
-        await hooks["experimental.chat.messages.transform"]?.(event, {
-          messages: event?.messages
-        });
-      }));
-    }
+    // V2 `context` is the only carrier: mutate `event.messages` in place.
+    // `event.system` is deliberately untouched (changing it invalidates the
+    // provider cache), and auxiliary `generate`/`title` calls never receive a
+    // reminder.
+    register("context", session.hook("context", async (event: any) => {
+      await hooks["experimental.chat.messages.transform"]?.(event, event);
+    }));
     debug("setup_hooks_registered");
   }
 };

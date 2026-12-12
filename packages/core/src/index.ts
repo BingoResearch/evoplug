@@ -22,8 +22,10 @@ export * from "./clock.js";
 export * from "./tx.js";
 export * from "./version-binding.js";
 export * from "./state-row.js";
+export * from "./product-version.js";
 export * from "./admission/index.js";
 export * from "./generated/host-vocabulary.js";
+export { validateJournalEvent } from "./generated/validators/journal-event.js";
 export * from "./ports/index.js";
 
 export type {

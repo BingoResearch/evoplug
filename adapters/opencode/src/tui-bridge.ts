@@ -35,6 +35,8 @@ export interface OpenCodeTuiBridge {
   readonly directory: string;
   confirm(prompt: TuiConfirmPrompt): Promise<TuiConfirmState>;
   choose(prompt: TuiChoicePrompt): Promise<TuiChoice>;
+  /** One-way user hint (`prompt_reminder`); never waits for an answer. */
+  notify(prompt: { readonly title?: string; readonly message: string }): boolean;
 }
 
 export interface OpenCodeTuiBridgeOptions {
@@ -223,6 +225,27 @@ export function createOpenCodeTuiBridge(
           noDecision: "unknown"
         }
       );
+    },
+    notify(prompt) {
+      const id = requestId();
+      const requestPath = join(directory, `.evoplug-request-${id}.json`);
+      try {
+        writeFileSync(
+          requestPath,
+          JSON.stringify({
+            schema_version: REQUEST_SCHEMA,
+            request_id: id,
+            kind: "notify",
+            title: prompt.title === undefined ? "EvoPlug" : prompt.title,
+            message: prompt.message,
+            created_at: Date.now()
+          }),
+          { flag: "wx", mode: 0o600 }
+        );
+        return true;
+      } catch {
+        return false;
+      }
     }
   };
 }

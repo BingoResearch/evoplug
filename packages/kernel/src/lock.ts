@@ -18,7 +18,7 @@ import { kernelError } from "./errors.js";
 const KERNEL_LOCK_FILE_NAME = "kernel.lock";
 const KERNEL_LOCK_FILE_MODE = 0o600;
 
-interface WriterLockRecord {
+export interface WriterLockRecord {
   readonly pid: number;
   readonly process_start_token: string;
   readonly boot_id: string;
@@ -116,7 +116,7 @@ export async function readWriterLock(path: string): Promise<WriterLockRecord | n
 }
 
 /** True when the recorded process is still the same process. */
-function isLockHolderLive(record: WriterLockRecord): boolean {
+export function isWriterLockLive(record: WriterLockRecord): boolean {
   if (!isProcessAlive(record.pid)) {
     return false;
   }
@@ -269,7 +269,7 @@ async function acquireAt(
   if (existing.kind === "missing") {
     return tryCreate(path, record);
   }
-  if (existing.kind !== "record" || isLockHolderLive(existing.record) || depth >= 8) {
+  if (existing.kind !== "record" || isWriterLockLive(existing.record) || depth >= 8) {
     return first;
   }
 
@@ -284,7 +284,7 @@ async function acquireAt(
   try {
     const current = await readForAcquire(path);
     if (current.kind === "invalid" ||
-        (current.kind === "record" && isLockHolderLive(current.record))) {
+        (current.kind === "record" && isWriterLockLive(current.record))) {
       return first;
     }
     if (current.kind === "record") {

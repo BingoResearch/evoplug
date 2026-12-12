@@ -7,7 +7,7 @@
  * `E_EVIDENCE_LIMITS_UNKNOWN` instead of guessing a state size.
  */
 
-import { newId, type Hash, type JsonValue, type Result } from "@evoplug/core";
+import { newId, type Hash, type Id, type JsonValue, type Result } from "@evoplug/core";
 
 import { evdErr, evdOk } from "./errors.js";
 import {
@@ -19,7 +19,7 @@ import {
   sortUtf8Strings,
   utf8Length,
 } from "./hashing.js";
-import { type BudgetEstimate, type BudgetInput, type BudgetLimitsView, type JevServiceProfile, type SemanticBackendCapability, type SemanticBackendLimits, type SemanticBudgetEstimate, type SemanticBudgetInput, type Shard, type EvdError } from "./types.js";
+import { type BudgetEstimate, type BudgetInput, type BudgetLimitsView, type JevServiceProfile, type SemanticBackendCapability, type SemanticBackendLimits, type SemanticBackendRequest, type SemanticBudgetEstimate, type SemanticBudgetInput, type Shard, type EvdError } from "./types.js";
 
 export interface ShardBudgetMetrics {
   /** Canonical serialized state text actually sent for this shard. */
@@ -30,6 +30,11 @@ export interface ShardBudgetMetrics {
   output_reserve: Record<string, number>;
   /** `required_for_issue` per `question_key`. */
   required_for_issue: Record<string, boolean>;
+  /**
+   * Exact semantic request body measured after the shard-local projection.
+   * Present only for capability profiles; Jev token estimation ignores it.
+   */
+  semantic_request?: SemanticBackendRequest;
 }
 
 const METRICS = new WeakMap<Shard, ShardBudgetMetrics>();
@@ -40,6 +45,17 @@ export function registerShardBudgetMetrics(shard: Shard, metrics: ShardBudgetMet
 
 export function shardBudgetMetrics(shard: Shard): ShardBudgetMetrics | undefined {
   return METRICS.get(shard);
+}
+
+/** Attaches the post-projection semantic body without replacing token metrics. */
+export function registerShardSemanticRequest(
+  shard: Shard,
+  request: SemanticBackendRequest
+): boolean {
+  const metrics = METRICS.get(shard);
+  if (metrics === undefined) return false;
+  METRICS.set(shard, { ...metrics, semantic_request: request });
+  return true;
 }
 
 function limitsOfProfile(
@@ -310,7 +326,7 @@ export function estimateSemanticBudget(
     estimate_key: estimateKey,
     shard_id: shard.shard_id,
     shard_key: shard.shard_key,
-    shard_plan_id: newId("splan", now),
+    shard_plan_id: input.shard_plan_id ?? newId("splan", now),
     capability_key: capability.capability_key,
     capability_hash: capability.capability_hash,
     service_profile_key: capability.capability_key,
@@ -327,6 +343,34 @@ export function estimateSemanticBudget(
     estimate_hash: semanticBudgetEstimateHashOf(draft),
   };
   return evdOk(estimate);
+}
+
+/**
+ * Estimates a capability shard from the body measured after its real
+ * shard-local projection. A shard without that measurement is rejected rather
+ * than estimated from excerpts alone or a fabricated request.
+ */
+export function estimateSemanticBudgetForShard(input: {
+  readonly shard: Shard;
+  readonly capability: SemanticBackendCapability;
+  readonly metrics: ShardBudgetMetrics;
+  readonly shard_plan_id: Id;
+  readonly now: number;
+}): Result<SemanticBudgetEstimate, EvdError> {
+  const request = input.metrics.semantic_request;
+  if (request === undefined) {
+    return evdErr("E_EVIDENCE_LIMITS_UNKNOWN", { field: "semantic_request" });
+  }
+  return estimateSemanticBudget(
+    {
+      shard: input.shard,
+      capability: input.capability,
+      request,
+      estimator: { name: "utf8-bytes", version: "1" },
+      shard_plan_id: input.shard_plan_id,
+    },
+    input.now
+  );
 }
 
 function semanticBudgetEstimateHashOf(estimate: Omit<SemanticBudgetEstimate, "estimate_hash">): Hash {

@@ -53,7 +53,39 @@ export interface GenerationSpecDeclaration {
   readonly legacy_default_backend?: boolean;
 }
 
-export const OMP_GENERATION_SPEC: GenerationSpecDeclaration = Object.freeze({
+const CREDENTIAL_ENV = Symbol.for("evoplug.cli_generation.credential_env_vars");
+
+/**
+ * OMP is the Pi-compatible CLI family, so the provider API-key names are the
+ * ones Pi documents (`docs/providers.md`). Only names are declared.
+ */
+const PROVIDER_CREDENTIAL_ENV = Object.freeze([
+  "ANTHROPIC_API_KEY",
+  "OPENAI_API_KEY",
+  "DEEPSEEK_API_KEY",
+  "NVIDIA_API_KEY",
+  "GEMINI_API_KEY",
+  "MISTRAL_API_KEY",
+  "GROQ_API_KEY",
+  "CEREBRAS_API_KEY",
+  "XAI_API_KEY",
+  "OPENROUTER_API_KEY",
+  "AI_GATEWAY_API_KEY",
+  "ZAI_API_KEY",
+  "ZAI_CODING_CN_API_KEY",
+  "OPENCODE_API_KEY",
+  "RADIUS_API_KEY",
+  "TYPESAFE_API_KEY",
+  "FIREWORKS_API_KEY",
+  "TOGETHER_API_KEY",
+  "BASETEN_API_KEY",
+  "KIMI_API_KEY",
+  "MINIMAX_API_KEY",
+  "MOONSHOT_API_KEY"
+]);
+
+export const OMP_GENERATION_SPEC: GenerationSpecDeclaration = Object.freeze(
+  Object.defineProperty({
   schema_version: "rsi.cli_generation_spec/1" as const,
   backend_id: "oh-my-pi.cli_spawn",
   host_id: OMP_HOST_ID,
@@ -91,4 +123,8 @@ export const OMP_GENERATION_SPEC: GenerationSpecDeclaration = Object.freeze({
   verification: "entry_observed" as const,
   protocol_versions: Object.freeze(["omp-print-json/1"]),
   network: "enabled" as const
-});
+  }, CREDENTIAL_ENV, {
+    value: PROVIDER_CREDENTIAL_ENV,
+    enumerable: false
+  })
+);

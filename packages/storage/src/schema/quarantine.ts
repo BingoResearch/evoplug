@@ -16,6 +16,7 @@ interface QuarantineEntry extends SqlRow {
   readonly reason_code: string;
   readonly payload_hash: string | null;
   readonly bytes_ref: string | null;
+  readonly segment_relative_path: string | null;
   readonly discovered_at: number;
   readonly resolved_at: number | null;
 }
@@ -29,6 +30,8 @@ interface QuarantineInsert {
   readonly commit_seq?: number;
   readonly payload_hash?: Hash;
   readonly bytes_ref?: string;
+  /** Home/base-relative segment that owns this quarantined byte range. */
+  readonly segment_relative_path?: string;
 }
 
 /**
@@ -54,10 +57,12 @@ export function insertQuarantine(source: StatementSource, input: QuarantineInser
     .prepare(
       `INSERT INTO quarantine (
          quarantine_id, scope, journal_id, byte_offset, commit_seq,
-         reason_code, payload_hash, bytes_ref, discovered_at, resolved_at
+         reason_code, payload_hash, bytes_ref, segment_relative_path,
+         discovered_at, resolved_at
        ) VALUES (
          :quarantine_id, :scope, :journal_id, :byte_offset, :commit_seq,
-         :reason_code, :payload_hash, :bytes_ref, :discovered_at, NULL
+         :reason_code, :payload_hash, :bytes_ref, :segment_relative_path,
+         :discovered_at, NULL
        )`,
     )
     .run({
@@ -69,6 +74,7 @@ export function insertQuarantine(source: StatementSource, input: QuarantineInser
       reason_code: input.reason_code,
       payload_hash: input.payload_hash ?? null,
       bytes_ref: input.bytes_ref ?? null,
+      segment_relative_path: input.segment_relative_path ?? null,
       discovered_at: input.discovered_at
     });
   return quarantineId;
@@ -97,7 +103,8 @@ export function listQuarantine(
   return source
     .prepare<QuarantineEntry>(
       `SELECT quarantine_id, scope, journal_id, byte_offset, commit_seq,
-              reason_code, payload_hash, bytes_ref, discovered_at, resolved_at
+              reason_code, payload_hash, bytes_ref, segment_relative_path,
+              discovered_at, resolved_at
          FROM quarantine
          ${where}
         ORDER BY discovered_at DESC, quarantine_id ASC

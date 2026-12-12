@@ -53,7 +53,17 @@ export interface GenerationSpecDeclaration {
   readonly legacy_default_backend?: boolean;
 }
 
-export const CODEX_GENERATION_SPEC: GenerationSpecDeclaration = Object.freeze({
+const CREDENTIAL_ENV = Symbol.for("evoplug.cli_generation.credential_env_vars");
+
+/**
+ * Codex's built-in OpenAI provider reads `OPENAI_API_KEY`; custom providers
+ * name their own `env_key` in `config.toml`, which the host reads itself and
+ * the kernel cannot enumerate.
+ */
+const PROVIDER_CREDENTIAL_ENV = Object.freeze(["OPENAI_API_KEY"]);
+
+export const CODEX_GENERATION_SPEC: GenerationSpecDeclaration = Object.freeze(
+  Object.defineProperty({
   schema_version: "rsi.cli_generation_spec/1" as const,
   backend_id: "codex.cli_spawn",
   host_id: CODEX_HOST_ID,
@@ -63,6 +73,11 @@ export const CODEX_GENERATION_SPEC: GenerationSpecDeclaration = Object.freeze({
     "exec",
     "--json",
     "--skip-git-repo-check",
+    // Codex >=0.169 disables project config and project MCP for `exec` in an
+    // untrusted directory. That matches this child by design: the snapshot is
+    // the complete generation context, so `--trust` is deliberately NOT passed
+    // (it would re-enable project config/hooks the flags below are removing).
+    // User-layer config in $CODEX_HOME still supplies model/provider/auth.
     // Appendix F.3/J.3/N.2: no tools and no extensions in the generation
     // child. 0.160.1 exposes no single "no tools" switch; these feature
     // switches remove shell/exec, browser, computer use, code mode, apps,
@@ -116,4 +131,8 @@ export const CODEX_GENERATION_SPEC: GenerationSpecDeclaration = Object.freeze({
   verification: "entry_observed" as const,
   protocol_versions: Object.freeze(["codex-exec-json/1"]),
   network: "enabled" as const
-});
+  }, CREDENTIAL_ENV, {
+    value: PROVIDER_CREDENTIAL_ENV,
+    enumerable: false
+  })
+);

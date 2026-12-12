@@ -1957,6 +1957,22 @@ export function createAnswerAggregator(deps: ExtendedAnswerAggregatorDeps): Answ
         hard_facts: reductions,
         omissions: rows.omissions.map((row) => omissionFromRow(row)),
       });
+      if (!reduced.ok) {
+        return reduced;
+      }
+      // DD-EVD-025 synthesizes the superseded identity by dropping the hard
+      // facts from the current key. That identity is a real predecessor only
+      // if its row was written; a session-end flush can be the first aggregate
+      // for a shard plan, and the deferred self-reference FK rejects a pointer
+      // at a row that never existed.
+      const supersedes = reduced.value.supersedes_aggregate_id;
+      if (
+        supersedes !== undefined &&
+        !rows.aggregates.some((row) => row.aggregate_id === supersedes)
+      ) {
+        const { supersedes_aggregate_id: _unpersisted, ...persisted } = reduced.value;
+        return evdOk(persisted);
+      }
       return reduced;
     },
   };

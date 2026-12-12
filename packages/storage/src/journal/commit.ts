@@ -11,6 +11,7 @@ import { expectedCommitRecords, insertCommitRecord } from "./commit-record.js";
 import type { JournalFramePayload } from "./payload.js";
 import type { JournalAppendResult } from "./writer.js";
 import { JournalWriter, receiptRelativePath } from "./writer.js";
+import { journalFramePayloadHash } from "./locator.js";
 import { recordFrameDurability } from "./state.js";
 
 /**
@@ -267,7 +268,10 @@ export function createJournalCommitter(options: JournalCommitterOptions): Journa
           first_commit_seq: receipt.first_commit_seq,
           member_count: receipt.member_count,
           trusted_prefix_end: receipt.file_offset + receipt.frame_bytes,
-          updated_at: now()
+          updated_at: now(),
+          frame_offset: receipt.file_offset,
+          frame_bytes: receipt.frame_bytes,
+          frame_payload_hash: journalFramePayloadHash(payload)
         });
         const records = expectedCommitRecords({
           journal_id: receipt.journal_id,
@@ -371,7 +375,10 @@ export function createJournalCommitter(options: JournalCommitterOptions): Journa
             first_commit_seq: receipt.first_commit_seq,
             member_count: receipt.member_count,
             trusted_prefix_end: receipt.file_offset + receipt.frame_bytes,
-            updated_at: now()
+            updated_at: now(),
+            frame_offset: receipt.file_offset,
+            frame_bytes: receipt.frame_bytes,
+            frame_payload_hash: journalFramePayloadHash(frame.payload)
           });
           const records = expectedCommitRecords({
             journal_id: receipt.journal_id,

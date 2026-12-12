@@ -340,13 +340,17 @@ export class OpenCodeCliGenerationAdapter {
       "</evoplug-review-snapshot>"
     ].join("\n");
     const args = ["run", "--standalone", "--format", "json", "--agent", "evoplug-generation", ...this.extraArgs];
+    // An attach-created adapter receives the caller's complete host snapshot.
+    // Use it as the whole child environment so kernel-owned variables cannot
+    // leak back in; the ambient process is only the compatibility fallback
+    // when callers intentionally omit `env`.
+    const sourceEnvironment = this.env ?? process.env;
     const environment = {
-      ...process.env,
-      ...(this.env ?? {}),
+      ...sourceEnvironment,
       // Appendix J.3: the generation child runs a dedicated agent with every
       // tool disabled. Inline config documents merge with the user's file
       // config, so the user's provider/model selection still applies.
-      OPENCODE_CONFIG_CONTENT: mergeGenerationConfig(process.env["OPENCODE_CONFIG_CONTENT"])
+      OPENCODE_CONFIG_CONTENT: mergeGenerationConfig(sourceEnvironment["OPENCODE_CONFIG_CONTENT"])
     };
     let child: ChildProcessWithoutNullStreams;
     try {

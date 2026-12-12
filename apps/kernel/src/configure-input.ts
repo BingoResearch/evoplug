@@ -20,6 +20,16 @@ import type { JevProvisioningInput } from "@evoplug/kernel";
 
 const ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 const PROBE_TIMEOUT_MS = 10_000;
+const RATE_LIMIT_MAX_RETRIES = 10;
+const RATE_LIMIT_BASE_DELAY_MS = 250;
+const RATE_LIMIT_MAX_DELAY_MS = 10_000;
+
+function rateLimitDelay(attempt: number): number {
+  return Math.min(
+    RATE_LIMIT_MAX_DELAY_MS,
+    RATE_LIMIT_BASE_DELAY_MS * 2 ** Math.max(0, attempt)
+  );
+}
 
 /** Validates a credential environment variable name; the value is never read. */
 export function validateCredentialEnv(value: string | null): Result<string, ErrorEnvelope> {
@@ -80,8 +90,84 @@ export interface ProviderProbeInput {
   readonly fetch?: typeof fetch;
 }
 
-function metadataRoute(baseUrl: string): string {
-  return baseUrl.includes("openrouter") ? "/api/v1/models" : "/models";
+/** Default caps for an endpoint whose metadata probe is unavailable. */
+export const FALLBACK_REQUEST_MAX_TOKENS = 16_384;
+export const FALLBACK_QUESTION_MAX_TOKENS = 8_192;
+
+/**
+ * Names the persisted provider from the wire path, not the host name.
+ *
+ * The profile schema only carries `typesafe` and `openrouter`; both provider
+ * wires are OpenAI-compatible envelopes selected by path, so a private gateway
+ * with `/chat/completions` or `/messages` is recorded as `openrouter` and a
+ * path with no known envelope stays the native `typesafe` protocol.
+ */
+function providerForRoute(route: string): "typesafe" | "openrouter" {
+  if (route.endsWith("/chat/completions") || route.endsWith("/messages")) {
+    return "openrouter";
+  }
+  return "typesafe";
+}
+
+/** The only explicit wire override accepted from the user surface. */
+export type JevWireOption = "feedback_json";
+
+/** Routes that carry a provider envelope; anything else needs `--wire`. */
+export function jevRouteSupported(route: string): boolean {
+  return route.endsWith("/chat/completions") || route.endsWith("/messages");
+}
+
+export const JEV_SUPPORTED_ROUTES_HINT =
+  "支持的 Jev 路径以 /chat/completions 或 /messages 结尾；其他路径必须显式传 --wire feedback_json";
+
+/** Adds the same actionable route hint to local and IPC configure errors. */
+export function addJevRouteHint(error: ErrorEnvelope): ErrorEnvelope {
+  if (
+    error.details.kind !== "field" ||
+    (error.details.rule !== "chat_completions_or_messages" &&
+      error.details.rule !== "full_path_required")
+  ) {
+    return error;
+  }
+  return {
+    ...error,
+    details: {
+      ...error.details,
+      rule: `${error.details.rule}:${JEV_SUPPORTED_ROUTES_HINT}`
+    }
+  };
+}
+
+/**
+ * The model catalogue lives next to the wire namespace, not at the origin.
+ * `/chat/completions` and `/messages` are replaced by `/models`; an opaque
+ * route keeps the `/api/v1` namespace when it already declares one, otherwise
+ * the origin-root `/models`. Host names are never inspected.
+ */
+function isOfficialOpenRouter(baseUrl: string): boolean {
+  try {
+    const host = new URL(baseUrl).hostname.toLowerCase();
+    return host === "openrouter.ai" || host.endsWith(".openrouter.ai");
+  } catch {
+    return false;
+  }
+}
+
+function usesApiV1Namespace(route: string): boolean {
+  return route === "/api/v1" || route.startsWith("/api/v1/");
+}
+
+function metadataRoute(route: string): string {
+  if (route.endsWith("/chat/completions")) {
+    return `${route.slice(0, -"/chat/completions".length)}/models`;
+  }
+  if (route.endsWith("/messages")) {
+    return `${route.slice(0, -"/messages".length)}/models`;
+  }
+  if (usesApiV1Namespace(route)) {
+    return "/api/v1/models";
+  }
+  return "/models";
 }
 
 function positiveInt(value: unknown): number | null {
@@ -119,15 +205,23 @@ export async function probeProviderMetadata(
   if (input.credential !== undefined && input.credential.length > 0) {
     headers["authorization"] = `Bearer ${input.credential}`;
   }
-  let response: Response;
-  try {
-    response = await doFetch(`${input.base_url}${metadataRoute(input.base_url)}`, {
-      method: "GET",
-      headers,
-      signal: AbortSignal.timeout(PROBE_TIMEOUT_MS)
-    });
-  } catch (error) {
-    return err(fieldError("--endpoint", `metadata_unreachable:${error instanceof Error ? error.name : "error"}`));
+  let response: Response | null = null;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      response = await doFetch(`${input.base_url}${metadataRoute(input.route)}`, {
+        method: "GET",
+        headers,
+        signal: AbortSignal.timeout(PROBE_TIMEOUT_MS)
+      });
+    } catch (error) {
+      return err(fieldError("--endpoint", `metadata_unreachable:${error instanceof Error ? error.name : "error"}`));
+    }
+    // 429/rate-limit: exponential backoff, at least ten retries.
+    if (response.status !== 429 || attempt >= RATE_LIMIT_MAX_RETRIES) break;
+    await new Promise((resolve) => setTimeout(resolve, rateLimitDelay(attempt)));
+  }
+  if (response === null) {
+    return err(fieldError("--endpoint", "metadata_unreachable:unknown"));
   }
   if (!response.ok) {
     return err(fieldError("--endpoint", `metadata_http_${String(response.status)}`));
@@ -139,13 +233,20 @@ export async function probeProviderMetadata(
     return err(fieldError("--endpoint", "metadata_json"));
   }
   const row = modelRecord(payload, input.model);
-  const contextLength = row === null ? null : positiveInt(row["context_length"]);
+  const limitRecord =
+    row !== null && typeof row["limit"] === "object" && row["limit"] !== null
+      ? (row["limit"] as Record<string, unknown>)
+      : null;
+  const contextLength = row === null
+    ? null
+    : positiveInt(row["context_length"]) ?? positiveInt(limitRecord?.["context"]);
   const topProvider =
     row !== null && typeof row["top_provider"] === "object" && row["top_provider"] !== null
       ? (row["top_provider"] as Record<string, unknown>)
       : null;
-  const maxCompletion =
-    topProvider === null ? null : positiveInt(topProvider["max_completion_tokens"]);
+  const maxCompletion = topProvider === null
+    ? positiveInt(limitRecord?.["output"])
+    : positiveInt(topProvider["max_completion_tokens"]) ?? positiveInt(limitRecord?.["output"]);
   const requestMax = maxCompletion !== null
     ? Math.min(maxCompletion, 8_192)
     : contextLength !== null
@@ -160,7 +261,7 @@ export async function probeProviderMetadata(
   const evidence = {
     schema_version: "rsi.jev_provider_metadata/1",
     base_url: input.base_url,
-    metadata_route: metadataRoute(input.base_url),
+    metadata_route: metadataRoute(input.route),
     requested_model: input.model,
     observed: {
       model_found: row !== null,
@@ -191,7 +292,8 @@ export function buildJevInput(
   model: string | null,
   credentialEnv: string,
   limits: JevLimitsInput = { request_max_tokens: null, question_max_tokens: null },
-  evidence?: ProviderMetadataEvidence
+  evidence?: ProviderMetadataEvidence,
+  wire?: JevWireOption
 ): Result<
   {
     readonly profile: JevProvisioningInput["profile"];
@@ -214,8 +316,34 @@ export function buildJevInput(
   if (url.protocol !== "https:" && url.protocol !== "http:") {
     return err(fieldError("--endpoint", "http_or_https"));
   }
-  const provider = url.hostname.includes("openrouter") ? "openrouter" : "typesafe";
-  const route = url.pathname === "" || url.pathname === "/" ? "/api/v1/messages" : url.pathname;
+  // `base_url` is persisted as `url.origin` and the route as `url.pathname`;
+  // userinfo, query and fragment would be dropped silently, so they must be
+  // rejected rather than half-stored.
+  if (url.username !== "" || url.password !== "") {
+    return err(fieldError("--endpoint", "no_userinfo"));
+  }
+  if (url.search !== "") {
+    return err(fieldError("--endpoint", "no_query"));
+  }
+  if (url.hash !== "") {
+    return err(fieldError("--endpoint", "no_fragment"));
+  }
+  // A bare origin is not a full endpoint: it would silently pick a wire the
+  // user never named. Both supported paths must be written out in full.
+  if (url.pathname === "" || url.pathname === "/") {
+    return err(fieldError("--endpoint", "full_path_required"));
+  }
+  const route = url.pathname;
+  if (wire === "feedback_json" && jevRouteSupported(route)) {
+    // The persisted profile has no wire column; the runtime derives it from
+    // provider + route. Allowing the override on a provider path would store
+    // `typesafe` but dispatch the provider envelope, so refuse the ambiguity.
+    return err(fieldError("--wire", "feedback_json_requires_non_provider_path"));
+  }
+  if (!jevRouteSupported(route) && wire !== "feedback_json") {
+    return err(fieldError("--endpoint", "chat_completions_or_messages"));
+  }
+  const provider = wire === "feedback_json" ? "typesafe" : providerForRoute(route);
   const evidenceRefs = evidence === undefined ? [] : [evidence.ref];
   const profile: JevProvisioningInput["profile"] = {
     provider,
@@ -323,6 +451,7 @@ export async function buildJevInputWithProbe(input: {
   readonly limits: JevLimitsInput;
   readonly skip_probe: boolean;
   readonly credential?: string | undefined;
+  readonly wire?: JevWireOption;
   readonly now?: number;
   readonly fetch?: typeof fetch;
 }): Promise<
@@ -336,7 +465,7 @@ export async function buildJevInputWithProbe(input: {
     ErrorEnvelope
   >
 > {
-  const base = buildJevInput(input.endpoint, input.model, input.credentialEnv, input.limits);
+  const base = buildJevInput(input.endpoint, input.model, input.credentialEnv, input.limits, undefined, input.wire);
   if (!base.ok) return base;
   if (input.skip_probe) {
     const limitsComplete =
@@ -357,12 +486,52 @@ export async function buildJevInputWithProbe(input: {
     ...(input.now === undefined ? {} : { now: input.now }),
     ...(input.fetch === undefined ? {} : { fetch: input.fetch })
   });
-  if (!probed.ok) return probed;
+  if (!probed.ok) {
+    // A non-OpenRouter address is usually a private gateway or a local
+    // OpenAI-compatible server that does not expose a model catalogue. The
+    // user still gets a usable profile with the documented default caps; the
+    // transport stays `unknown` so the evidence layer can keep it shadow-only.
+    if (!isOfficialOpenRouter(base.value.profile.base_url)) {
+      const request = input.limits.request_max_tokens ?? FALLBACK_REQUEST_MAX_TOKENS;
+      const question = input.limits.question_max_tokens ??
+        Math.min(FALLBACK_QUESTION_MAX_TOKENS, request);
+      const fallback = buildJevInput(input.endpoint, input.model, input.credentialEnv, {
+        request_max_tokens: request,
+        question_max_tokens: question
+      }, undefined, input.wire);
+      if (!fallback.ok) return fallback;
+      return ok({
+        ...fallback.value,
+        evidence_bytes: null,
+        warnings: ["metadata_unavailable:default_limits"]
+      });
+    }
+    return probed;
+  }
   const merged = {
     request_max_tokens: input.limits.request_max_tokens ?? probed.value.request_max_tokens,
     question_max_tokens: input.limits.question_max_tokens ?? probed.value.question_max_tokens
   };
   if (merged.request_max_tokens === null || merged.question_max_tokens === null) {
+    // A private gateway may answer for the model without exposing limits. Keep
+    // the existing shadow-only compatibility: default caps make the profile
+    // usable for setup, but `source=unknown` and empty evidence refs keep
+    // `production_use=false` until real limits and evidence exist.
+    if (!isOfficialOpenRouter(base.value.profile.base_url)) {
+      const request = merged.request_max_tokens ?? FALLBACK_REQUEST_MAX_TOKENS;
+      const question = merged.question_max_tokens ??
+        Math.min(FALLBACK_QUESTION_MAX_TOKENS, request);
+      const fallback = buildJevInput(input.endpoint, input.model, input.credentialEnv, {
+        request_max_tokens: request,
+        question_max_tokens: question
+      }, undefined, input.wire);
+      if (!fallback.ok) return fallback;
+      return ok({
+        ...fallback.value,
+        evidence_bytes: probed.value.bytes,
+        warnings: ["metadata_unavailable:default_limits"]
+      });
+    }
     return err(fieldError("--request-max-tokens", "required_when_metadata_omits_model"));
   }
   const built = buildJevInput(
@@ -370,7 +539,8 @@ export async function buildJevInputWithProbe(input: {
     input.model,
     input.credentialEnv,
     merged,
-    probed.value
+    probed.value,
+    input.wire
   );
   if (!built.ok) return built;
   return ok({

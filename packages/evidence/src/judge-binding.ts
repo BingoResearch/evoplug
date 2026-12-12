@@ -11,7 +11,7 @@ import { err, newId, type Hash, type JsonValue, type Result, type SourceRef } fr
 
 import { evdErr, evdForwarded, evdOk } from "./errors.js";
 import { adapterContractHash, dispatchKeyV3, semanticEvidenceSetHash, semanticQuestionSetHash, propositionBindingsDigest, questionBindingsDigest, requestHashV3, semanticScopeKey, sortUtf8Strings, stateContentHash, stateHashOf, templateBindingsDigest, utf8Length } from "./hashing.js";
-import type { BindingInput, ChoiceQuestion, DependencyUnit, EvidencePack, JevTypedAdapterRequest, JudgeRequestBindingV3, JudgeState, JudgeStateManifest, NoulPropositionBinding, NoulQuestion, PlannedQuestion, QuestionBinding, QuestionPlan, ScoreQuestion, SemanticBackendCapability, SemanticBackendRef, SemanticBackendRequest, SemanticQuestionRequest, SemanticScope, SemanticValidationBinding, Shard, TemplateBinding, TypedJudgeQuestion } from "./types.js";
+import type { BindingInput, ChoiceQuestion, DependencyUnit, EvidencePack, EvdError, JevTypedAdapterRequest, JudgeRequestBindingV3, JudgeState, JudgeStateManifest, NoulPropositionBinding, NoulQuestion, PlannedQuestion, QuestionBinding, QuestionPlan, ScoreQuestion, SemanticBackendCapability, SemanticBackendRef, SemanticBackendRequest, SemanticQuestionRequest, SemanticScope, SemanticValidationBinding, Shard, TemplateBinding, TypedJudgeQuestion } from "./types.js";
 
 export interface SemanticQuestionOptions {
   /** Pre-registered noul equivalence mappings keyed by `question_key|proposition_id`. */
@@ -381,7 +381,7 @@ function evidenceEntries(
  * declaration, and that value is used as it stands; a budget that carries a
  * remaining budget must carry a usable one.
  */
-function semanticStageDeadline(
+export function semanticStageDeadline(
   budget: BindingInput["budget"]
 ): { ok: true; value: number } | { ok: false } {
   const stage = budget.deadline_ms;
@@ -405,6 +405,109 @@ function isUsableDeadline(value: unknown): value is number {
     value >= 1 &&
     value <= 86_400_000
   );
+}
+
+export interface SemanticRequestBodyInput {
+  readonly plan: QuestionPlan;
+  readonly shard: Shard;
+  readonly pack: EvidencePack;
+  readonly manifest: JudgeStateManifest;
+  /** Exact projected state object; only serialized here. */
+  readonly state: object;
+  readonly capability: SemanticBackendCapability;
+  readonly backend: SemanticBackendRef;
+  readonly deadline_ms: number;
+  readonly units?: readonly DependencyUnit[];
+  readonly state_ref?: SourceRef;
+  readonly budget_ref?: SourceRef;
+  readonly adapter_request: SemanticBackendRequest["adapter_request"];
+  readonly created_at: number;
+  /** Caller already selected the shard questions; keeps one filter pass. */
+  readonly shard_questions?: readonly PlannedQuestion[];
+}
+
+export interface SemanticRequestBody {
+  readonly request: SemanticBackendRequest;
+  readonly shard_questions: readonly PlannedQuestion[];
+}
+
+/**
+ * Builds the exact `SemanticBackendRequest` body from a real shard-local
+ * projection. Budget estimation calls this after the manifest/state exist;
+ * `buildJudgeRequest` calls the same helper after its binding gates, so the
+ * measured bytes and the eventual request body cannot drift.
+ *
+ * It deliberately performs no validator/backend/scope gate: those remain in
+ * `buildJudgeRequest` and are rechecked on the actual request.
+ */
+export function buildSemanticRequestBody(
+  input: SemanticRequestBodyInput
+): Result<SemanticRequestBody, EvdError> {
+  const shardQuestions =
+    input.shard_questions === undefined
+      ? input.plan.questions.filter(
+          (question) =>
+            input.shard.question_keys.includes(question.question_key) ||
+            input.shard.question_ids.includes(question.question_id)
+        )
+      : [...input.shard_questions];
+  const questionCheck = validateQuestions(shardQuestions);
+  if (!questionCheck.ok) {
+    return err(questionCheck.error);
+  }
+  const stateJson = JSON.parse(JSON.stringify(input.state)) as JsonValue;
+  const stateHash = stateHashOf(stateJson);
+  const stateContent = stateContentHash(stateJson);
+  const semanticQuestions = shardQuestions.map((question) =>
+    semanticQuestion(
+      question,
+      questionClassFor(question, input.plan.state_profile),
+      input.manifest
+    )
+  );
+  semanticQuestions.sort((a, b) => (a.question_key < b.question_key ? -1 : 1));
+  const evidence = evidenceEntries(input.manifest, input.units ?? []);
+  const questionSetHash = semanticQuestionSetHash(semanticQuestions);
+  const evidenceSetHash = evidenceSetHashOf(evidence);
+  const stateBytes = utf8Length(JSON.stringify(stateJson));
+  const stateRef: SourceRef =
+    input.state_ref ??
+    (`blob://${stateContent}#bytes=0-${String(stateBytes)}` as SourceRef);
+  const request: SemanticBackendRequest = {
+    schema_version: "rsi.semantic_backend_request/1",
+    request_id: newId("jreq"),
+    binding_id: newId("bind"),
+    backend: input.backend,
+    method: input.capability.method,
+    scope: input.capability.scope,
+    pack: {
+      pack_id: input.pack.pack_id,
+      pack_key: input.pack.pack_key,
+      pack_hash: input.pack.pack_hash,
+    },
+    manifest: {
+      manifest_id: input.manifest.manifest_id,
+      manifest_key: input.manifest.manifest_key,
+      manifest_hash: input.manifest.manifest_hash,
+    },
+    state: {
+      schema_version: "rsi.judge_state/2",
+      state_ref: stateRef,
+      state_hash: stateHash,
+      state_content_hash: stateContent,
+      content_bytes: stateBytes,
+    },
+    evidence,
+    questions: semanticQuestions,
+    question_set_hash: questionSetHash,
+    evidence_set_hash: evidenceSetHash,
+    deadline_ms: input.deadline_ms,
+    budget_ref: input.budget_ref ?? stateRef,
+    authorization_ref: null,
+    adapter_request: input.adapter_request,
+    created_at: input.created_at,
+  };
+  return evdOk({ request, shard_questions: shardQuestions });
 }
 
 export function buildJudgeRequest(
@@ -468,9 +571,6 @@ export function buildJudgeRequest(
     }
   }
 
-  const stateJson = JSON.parse(JSON.stringify(state)) as JsonValue;
-  const stateHash = stateHashOf(stateJson);
-  const stateContent = stateContentHash(stateJson);
   const questionBindings = shardQuestions.map(questionBindingFor);
   const questionDigest = questionBindingsDigest(questionBindings);
   const noulBindings = buildNoulBindings(shardQuestions, context.options);
@@ -488,13 +588,9 @@ export function buildJudgeRequest(
       reason: capability.transport_status !== "verified" ? "transport_unverified" : "limits_incomplete",
     });
   }
-  const questionClasses: SemanticQuestionRequest["question_class"][] = [];
-  const questionClassByKey = new Map<string, SemanticQuestionRequest["question_class"]>();
-  for (const question of shardQuestions) {
-    const questionClass = questionClassFor(question, plan.state_profile);
-    questionClasses.push(questionClass);
-    questionClassByKey.set(question.question_key, questionClass);
-  }
+  const questionClasses = shardQuestions.map((question) =>
+    questionClassFor(question, plan.state_profile)
+  );
   const scopeMiss = scopeCovers(capability.scope, questionClasses, plan.issue_type, plan.state_profile);
   if (scopeMiss !== null) {
     return evdErr("E_SEMANTIC_SCOPE_UNSUPPORTED", {
@@ -540,18 +636,6 @@ export function buildJudgeRequest(
     return evdErr("E_EVIDENCE_LIMITS_UNKNOWN", { field: "deadline_ms" });
   }
 
-  const semanticQuestions = shardQuestions.map((question) =>
-    semanticQuestion(
-      question,
-      questionClassByKey.get(question.question_key) ?? "intent_relation",
-      manifest
-    )
-  );
-  semanticQuestions.sort((a, b) => (a.question_key < b.question_key ? -1 : 1));
-  const evidence = evidenceEntries(manifest, context.units ?? []);
-  const questionSetHash = semanticQuestionSetHash(semanticQuestions);
-  const evidenceSetHash = evidenceSetHashOf(evidence);
-
   let adapterRequest: JevTypedAdapterRequest | null = null;
   let contractHash: Hash | null = null;
   if (capability.backend_kind === "jev_typed") {
@@ -583,6 +667,31 @@ export function buildJudgeRequest(
     };
   }
 
+  const body = buildSemanticRequestBody({
+    plan,
+    shard,
+    pack,
+    manifest,
+    state,
+    capability,
+    backend: input.backend,
+    deadline_ms: semanticDeadline.value,
+    ...(context.units === undefined ? {} : { units: context.units }),
+    ...(context.state_ref === undefined ? {} : { state_ref: context.state_ref }),
+    ...(context.budget_ref === undefined ? {} : { budget_ref: context.budget_ref }),
+    adapter_request: adapterRequest,
+    created_at: input.created_at,
+    shard_questions: shardQuestions,
+  });
+  if (!body.ok) return body;
+  const request = body.value.request;
+  const questionSetHash = request.question_set_hash;
+  const evidenceSetHash = request.evidence_set_hash;
+  const stateContent = request.state?.state_content_hash;
+  if (stateContent === undefined) {
+    return evdErr("E_EVIDENCE_LIMITS_UNKNOWN", { field: "state" });
+  }
+
   const scopeKey = semanticScopeKey(capability.scope);
   const requestHash = requestHashV3({
     backend: input.backend,
@@ -603,41 +712,6 @@ export function buildJudgeRequest(
     question_bindings_digest: questionDigest,
     adapter_request_hash: adapterRequest?.adapter_contract_hash ?? null,
   });
-  const stateBytes = utf8Length(JSON.stringify(stateJson));
-  const stateRef: SourceRef =
-    context.state_ref ??
-    (`blob://${stateContent}#bytes=0-${String(stateBytes)}` as SourceRef);
-
-  const request: SemanticBackendRequest = {
-    schema_version: "rsi.semantic_backend_request/1",
-    request_id: newId("jreq"),
-    binding_id: newId("bind"),
-    backend: input.backend,
-    method: capability.method,
-    scope: capability.scope,
-    pack: { pack_id: pack.pack_id, pack_key: pack.pack_key, pack_hash: pack.pack_hash },
-    manifest: {
-      manifest_id: manifest.manifest_id,
-      manifest_key: manifest.manifest_key,
-      manifest_hash: manifest.manifest_hash,
-    },
-    state: {
-      schema_version: "rsi.judge_state/2",
-      state_ref: stateRef,
-      state_hash: stateHash,
-      state_content_hash: stateContent,
-      content_bytes: stateBytes,
-    },
-    evidence,
-    questions: semanticQuestions,
-    question_set_hash: questionSetHash,
-    evidence_set_hash: evidenceSetHash,
-    deadline_ms: semanticDeadline.value,
-    budget_ref: context.budget_ref ?? (`blob://${stateContent}#bytes=0-${String(stateBytes)}` as SourceRef),
-    authorization_ref: null,
-    adapter_request: adapterRequest,
-    created_at: input.created_at,
-  };
 
   return evdOk({
     schema_version: "rsi.judge_request_binding/3",

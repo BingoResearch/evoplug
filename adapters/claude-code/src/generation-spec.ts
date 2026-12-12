@@ -6,7 +6,7 @@
  * only `loaded` evidence, which is why the spec never claims verification.
  */
 
-import { CLAUDE_HOST_ID, CLAUDE_HOST_VERSION } from "./manifest.js";
+import { CLAUDE_HOST_ID } from "./manifest.js";
 
 /**
  * Structural mirror of the kernel's `CliGenerationSpec`.
@@ -64,11 +64,33 @@ export interface GenerationSpecDeclaration {
   };
 }
 
-export const CLAUDE_CODE_GENERATION_SPEC: GenerationSpecDeclaration = Object.freeze({
+const CREDENTIAL_ENV = Symbol.for("evoplug.cli_generation.credential_env_vars");
+
+/**
+ * Credential variables present in the installed Claude Code binary. The SDK
+ * reads the same names; values are merged at spawn time only.
+ */
+const PROVIDER_CREDENTIAL_ENV = Object.freeze([
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "ANTHROPIC_FOUNDRY_API_KEY",
+  "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
+  "ANTHROPIC_AWS_API_KEY",
+  "ANTHROPIC_IDENTITY_TOKEN",
+  "CLAUDE_CODE_API_KEY",
+  "CLAUDE_CODE_OAUTH_TOKEN"
+]);
+
+export const CLAUDE_CODE_GENERATION_SPEC: GenerationSpecDeclaration = Object.freeze(
+  Object.defineProperty({
   schema_version: "rsi.cli_generation_spec/1" as const,
   backend_id: "claude-code.cli_spawn",
   host_id: CLAUDE_HOST_ID,
-  backend_version: CLAUDE_HOST_VERSION,
+  // The generation probe reads the live host version and the persisted
+  // host_contract pin wins. This declaration must not present the design-time
+  // manifest baseline as a runtime backend version, so an unreported version
+  // stays explicitly unknown.
+  backend_version: "unknown",
   binary_name: "claude",
   argv_template: Object.freeze([
     "-p",
@@ -110,4 +132,8 @@ export const CLAUDE_CODE_GENERATION_SPEC: GenerationSpecDeclaration = Object.fre
     max_output_bytes: 1_048_576,
     cancel_signal: "SIGTERM" as const
   })
-});
+  }, CREDENTIAL_ENV, {
+    value: PROVIDER_CREDENTIAL_ENV,
+    enumerable: false
+  })
+);

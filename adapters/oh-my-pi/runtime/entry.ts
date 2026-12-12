@@ -14,6 +14,9 @@ import { fileURLToPath } from "node:url";
 import {
   loadHostRuntimeConfig,
   claimRuntimeLoad,
+  detectInteractiveHostSession,
+  isGenerationChild,
+  deliveryNotifyUser,
   handleHumanConfirmationCall,
   handleRuntimeCall,
   handleSessionConfirmationCall,
@@ -21,11 +24,20 @@ import {
   nativeReasonAskerFromHostContext,
   nativeConfirmerFromUiContext,
   nativeConfirmerFromHostContext,
+  runEvoplugCommand,
   startHostRuntime,
   type HostRuntime,
   type HostRuntimeSubmitOutcome,
   type RuntimeCall
 } from "@evoplug/host-runtime";
+
+/**
+ * Wall-clock window for retrying a transient `E_IO` runtime start. A fixed
+ * attempt count multiplied by the kernel launch budget (2 s) stretched this to
+ * minutes when the configured launch argv exits immediately.
+ */
+const START_RETRY_WINDOW_MS = 10_000;
+const START_RETRY_INTERVAL_MS = 250;
 
 function artifactPaths(metaUrl: string): { root: string; config: string } {
   const here = dirname(fileURLToPath(metaUrl));
@@ -104,13 +116,55 @@ function jsonPayload(value: unknown): unknown {
   }
 }
 
+/** `prompt_reminder` hint: host UI only, never part of the injected text. */
+function notifyDeliveryUser(ctx: unknown, call: RuntimeCall): void {
+  const text = deliveryNotifyUser(call);
+  if (text === null) return;
+  try {
+    (ctx as { ui?: { notify?: (message: string, type?: string) => void } } | null)?.ui?.notify?.(text, "info");
+  } catch {
+    // The delivery itself already succeeded.
+  }
+}
+
 export default async function evoplugOmpRuntime(pi: any): Promise<void> {
+  if (isGenerationChild()) return;
   const paths = artifactPaths(import.meta.url);
   const root = paths.root;
   const releaseLoad = claimRuntimeLoad(paths.config);
   if (releaseLoad === null) return;
   const loaded = await loadHostRuntimeConfig(paths.config);
-  if (!loaded.ok) { releaseLoad(); return; }
+  if (!loaded.ok) {
+    if (typeof pi.registerCommand === "function") {
+      pi.registerCommand("evoplug", {
+        description: "EvoPlug runtime config is unavailable",
+        handler: async (_args: string, ctx: any): Promise<void> => {
+          ctx?.ui?.notify?.("EvoPlug: 运行时配置不可用，请重新运行 bin/evolve setup。", "error");
+        }
+      });
+    }
+    releaseLoad();
+    return;
+  }
+
+  if (typeof pi.registerCommand === "function") {
+    pi.registerCommand("evoplug", {
+      description: "EvoPlug: pending candidates, ask, Jev setup",
+      handler: async (args: string, ctx: any): Promise<void> => {
+        if (ctx === null || ctx === undefined || typeof ctx.ui?.input !== "function") {
+          return;
+        }
+        await runEvoplugCommand(args, {
+          config: loaded.config,
+          ui: {
+            input: (title: string, placeholder?: string) => ctx.ui.input(title, placeholder),
+            notify: (message: string, type?: "info" | "warning" | "error") =>
+              ctx.ui.notify(message, type)
+          }
+        });
+      }
+    });
+  }
 
   let runtime: HostRuntime | null = null;
   /**
@@ -235,6 +289,7 @@ export default async function evoplugOmpRuntime(pi: any): Promise<void> {
       artifact_root: root,
       registration_hash: loaded.config.registration_hash,
       host_version: loaded.config.host_version ?? process.env["EVOPLUG_HOST_VERSION"] ?? "unknown",
+      interactive: detectInteractiveHostSession("oh-my-pi"),
       ephemeral: false,
       // A kernel probe session has no admitted delivery and runs under a hard
       // wall-clock cap. Waiting the full delivery poll window in
@@ -252,14 +307,32 @@ export default async function evoplugOmpRuntime(pi: any): Promise<void> {
   // seconds. Retry that transient case instead of leaving the session without
   // a runtime for its whole lifetime.
   let started = await startHostRuntime(startOptions);
-  // Keep the retry window short enough for a short interactive session: a
-  // 30 s window used to outlive the whole session.
-  for (let attempt = 0; attempt < 40 && !started.ok && started.error.code === "E_IO"; attempt += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 250));
+  // Keep the retry window short enough for a short interactive session, and
+  // bound it by wall clock: each attempt pays the kernel launch budget, so an
+  // attempt count would block the first hook for minutes on a failing launch.
+  const retryDeadline = Date.now() + START_RETRY_WINDOW_MS;
+  for (let attempt = 0; !started.ok && started.error.code === "E_IO" && Date.now() < retryDeadline; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, START_RETRY_INTERVAL_MS));
     started = await startHostRuntime(startOptions);
   }
-  if (!started.ok) { releaseLoad(); return; }
-  runtime = started.runtime;
+  if (!started.ok) {
+    process.stderr.write(`evoplug runtime: start ${JSON.stringify(started.error)}\n`);
+  } else {
+    runtime = started.runtime;
+  }
+  let lastStartAttempt = Date.now();
+  let startInFlight: Promise<void> | null = null;
+  const retryStart = (): void => {
+    if (runtime !== null || startInFlight !== null) return;
+    const now = Date.now();
+    if (now - lastStartAttempt < 5_000) return;
+    lastStartAttempt = now;
+    startInFlight = startHostRuntime(startOptions).then((outcome) => {
+      if (outcome.ok) runtime = outcome.runtime;
+    }).catch(() => undefined).finally(() => {
+      startInFlight = null;
+    });
+  };
 
   const inflight = new Set<Promise<void>>();
   /**
@@ -378,6 +451,10 @@ export default async function evoplugOmpRuntime(pi: any): Promise<void> {
     payload: unknown,
     ctx: unknown
   ): Promise<HostRuntimeSubmitOutcome | null> => {
+    if (runtime === null) {
+      retryStart();
+      return Promise.resolve(null);
+    }
     const sessionId = nativeSessionId(event, ctx);
     const receivedAt = Date.now();
     if (!inputAccepted && OBSERVATION_EVENTS.has(hostEvent)) {
@@ -467,11 +544,16 @@ export default async function evoplugOmpRuntime(pi: any): Promise<void> {
     );
     const call = outcome?.call ?? null;
     if (call !== null && call.kind === "deliver") {
+      // `session_stop` `additionalContext` becomes a hidden
+      // `session-stop-continuation`: the host runs another turn and the
+      // continuation cap applies. That is a real side effect, not an
+      // injection. Decline this carrier and let the next
+      // `before_agent_start` deliver it as a hidden user message.
       await runtime?.reportResult(call.call_id, {
-        kind: "deliver", state: "completed",
-        result: { delivery_id: call.request.delivery_id, submitted: "true", inclusion: { level: "provider_payload" }, degraded: false, completed_at: Date.now() }
+        kind: "deliver",
+        state: "not_injected",
+        reason: "not_injected"
       });
-      return { additionalContext: call.content.text, continue: true };
     }
     return undefined;
   });
@@ -523,6 +605,7 @@ export default async function evoplugOmpRuntime(pi: any): Promise<void> {
         completed_at: Date.now()
       }
     });
+    notifyDeliveryUser(ctx, call);
     return { message: { customType: "evoplug", content: call.content.text, display: false } };
   });
 }

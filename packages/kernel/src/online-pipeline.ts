@@ -78,7 +78,8 @@ import type {
   TriggerOrigin,
   TriggerPolicy,
   TriggerScope,
-  VerifiedSignal
+  VerifiedSignal,
+  DeliveryPending
 } from "@evoplug/core/host";
 import {
   admitTrigger,
@@ -323,6 +324,13 @@ export type QpPlanningResult =
       readonly plan: OnlineQuestionPlan;
       /** QP's persisted lifecycle state, returned beside the plan. */
       readonly plan_state?: OnlinePlanState;
+      /**
+       * Committed issue projection after the plan was appended. A planner that
+       * opens a proposed issue before planning returns the post-confirm
+       * version; structural legacy ports omit it and the stage keeps the
+       * discovery issue.
+       */
+      readonly issue?: OnlineIssue;
     }
   | {
       readonly status: "no_op";
@@ -339,7 +347,7 @@ export type QpPlanningResult =
 export interface QpTransitionResult {
   readonly status: "ok" | "no_op" | "rejected";
   readonly issue?: OnlineIssue;
-  readonly errors: ReadonlyArray<{ readonly code: string }>;
+  readonly errors: ReadonlyArray<{ readonly code: string; readonly details?: unknown }>;
 }
 
 export interface OnlineCloseEvidenceDraft {
@@ -420,6 +428,8 @@ export interface QpPipelineDeps {
   readonly planner_version?: string;
   /** Window start for discovery; defaults to the binding watermark. */
   readonly progress_from_watermark?: number;
+  /** Durable pending work for a boundary with no new discovery. */
+  readonly pending_work?: import("@evoplug/core/evidence").QpPendingWorkReadPort;
 }
 
 /* ------------------------------ EVD ------------------------------- */
@@ -438,6 +448,8 @@ export interface EvdPipelineDeps {
   readonly writer: EvdStateWritePort;
   readonly backend: SemanticBackendRef;
   readonly service_profile: JevServiceProfile | SemanticBackendCapability;
+  /** Persisted profile row id; required for capability profiles. */
+  readonly service_profile_id?: Id;
   readonly service_profile_key: Hash;
   readonly validator_binding_id: Id;
   readonly validator_binding_key: Hash;
@@ -575,6 +587,8 @@ export interface DecisionInputsPipelinePort {
     readonly binding: VersionBinding;
     readonly issue: OnlineIssue;
     readonly aggregate: AnswerAggregateV2;
+    /** Set only for the explicit audit-only tail; see delivery.prepare. */
+    readonly audit_only_reason?: "semantic_judge_disabled";
   }): Promise<Result<DecisionDraft["inputs"], ErrorEnvelope>>;
 }
 
@@ -584,6 +598,8 @@ interface DeliveryPreparation {
   readonly plan: DeliveryPlan;
   readonly content: DeliveryContentCheck;
   readonly outbox: DeliveryOutboxEnqueue<"delivery.dispatch">;
+  /** Present only when `prompt_reminder` is on and a trigger is persisted. */
+  readonly pending?: DeliveryPending;
 }
 
 export interface DeliveryPipelinePort {
@@ -592,10 +608,19 @@ export interface DeliveryPipelinePort {
     readonly issue: OnlineIssue;
     readonly aggregate: AnswerAggregateV2;
     readonly pack: EvidencePack;
+    /** Persisted trigger event the delivery boundary belongs to. */
+    readonly trigger_event_id?: Id<"trg"> | null;
+    /**
+     * Set only for the explicit audit-only tail: the aggregate carries no
+     * judged basis because `semantic_judge` is off. The delivery row is an
+     * audit record, so the port must not stage a pending entry or outbox.
+     */
+    readonly audit_only_reason?: "semantic_judge_disabled";
   }): Promise<Result<DeliveryPreparation, ErrorEnvelope>>;
   create(input: {
     readonly plan: DeliveryPlan;
     readonly content: DeliveryContentCheck;
+    readonly pending?: DeliveryPending;
   }): Promise<Result<DeliveryCreateResult, ErrorEnvelope>>;
   enqueue(
     outbox: DeliveryOutboxEnqueue<"delivery.dispatch">
@@ -1288,8 +1313,8 @@ function failureCode(errors: ReadonlyArray<{ readonly code: string }>): string {
   return errors[0]?.code ?? "E_INTERNAL";
 }
 
-async function runQpStage(
-  deps: OnlinePipelineDeps,
+export async function runQpStage(
+  deps: Pick<OnlinePipelineDeps, "qp">,
   event: CommittedHostEvent
 ): Promise<Result<QpStageResult, ErrorEnvelope>> {
   const planner = deps.qp.planner;
@@ -1330,7 +1355,7 @@ async function runQpStage(
       policy_version: deps.qp.planner_version ?? DEFAULT_PLANNER_VERSION
     });
     if (planned.status === "planned") {
-      issues.push(issue);
+      issues.push(planned.issue ?? issue);
       plans.push(planned.plan);
       // Lifecycle is a persisted fact. A structural planner that omits it must
       // leave resolution to the injected lifecycle reader; this stage never
@@ -1381,6 +1406,13 @@ interface CompiledPlan {
   readonly skipped_shard_keys: readonly string[];
   /** Questions proved by verified hard facts; re-validated by the reducer. */
   readonly decided_question_keys: readonly string[];
+  /**
+   * The plan was compiled with `semantic_judge` off under `shadow` dispatch,
+   * so its unsettled shards stay `planned` without a request binding. The tail
+   * still records aggregation, decision and a delivery audit row, but never
+   * dispatches, supplements, queues or renders a reminder.
+   */
+  readonly audit_only: boolean;
 }
 
 function writeResultOk(result: { readonly ok: boolean }): boolean {
@@ -1742,6 +1774,9 @@ async function runEvdStage(
       closure: closure.value,
       snapshot,
       service_profile: evd.service_profile,
+      ...(evd.service_profile_id === undefined
+        ? {}
+        : { service_profile_id: evd.service_profile_id }),
       limits: evd.limits,
       binding: plan.binding,
       shard_policy_version: "per_shard/1"
@@ -1939,7 +1974,9 @@ async function runEvdStage(
       bindings,
       dispatch: dispatchDecision,
       skipped_shard_keys: skippedShardKeys,
-      decided_question_keys: decidedQuestionKeys
+      decided_question_keys: decidedQuestionKeys,
+      audit_only:
+        !semanticEnabled && dispatchMode === "shadow" && dispatchedShardKeys.length > 0
     });
   }
   return ok(compiled);
@@ -2157,8 +2194,13 @@ async function runAggregateStage(
     // applied only on the original frozen snapshot/shard plan at the same
     // binding: the reducer re-validates every decided key against the frozen
     // hard facts, so an out-of-snapshot fact can never be smuggled in.
+    //
+    // The audit-only tail never supplements: `semantic_judge` is off and the
+    // shard was never bound, so there is no dispatch whose gaps could be
+    // closed. Running the hook would turn an audit record into real work.
     const supplement = deps.evidence_supplement;
     if (
+      !entry.audit_only &&
       chosen.final_state === "needs_evidence" &&
       supplement !== undefined &&
       issue !== undefined
@@ -2448,6 +2490,13 @@ async function runJudgmentStage(
     if (plan === undefined || aggregate === undefined || issue === undefined || entry === undefined) {
       continue;
     }
+    // The audit-only tail exists to leave an aggregate, decision and delivery
+    // audit row. It must not transition the issue: `semantic_judge` is off, so
+    // a `needs_evidence`/unknown aggregate is not evidence that the issue has
+    // advanced.
+    if (entry.audit_only) {
+      continue;
+    }
 
     if (judgedBasis(aggregate)) {
       const judged = await planner.recordJudgment({
@@ -2670,12 +2719,14 @@ async function runDecisionStage(
   event: CommittedHostEvent,
   issues: readonly OnlineIssue[],
   plans: readonly OnlineQuestionPlan[],
+  compiled: readonly CompiledPlan[],
   aggregates: readonly AnswerAggregateV2[]
 ): Promise<Result<DecisionStageResult, ErrorEnvelope>> {
   const decisionIds: Id<"dec">[] = [];
   for (let index = 0; index < aggregates.length; index += 1) {
     const aggregate = aggregates[index];
     const plan = plans[index];
+    const entry = compiled[index];
     const issue = issues.find((candidate) => candidate.issue_id === plan?.issue_id);
     if (aggregate === undefined || plan === undefined || issue === undefined) {
       continue;
@@ -2684,7 +2735,10 @@ async function runDecisionStage(
       event,
       binding: event.binding,
       issue,
-      aggregate
+      aggregate,
+      ...(entry?.audit_only === true
+        ? { audit_only_reason: "semantic_judge_disabled" as const }
+        : {})
     });
     if (!inputs.ok) {
       return err(inputs.error);
@@ -2722,7 +2776,8 @@ async function runDeliveryStage(
   issues: readonly OnlineIssue[],
   plans: readonly OnlineQuestionPlan[],
   compiled: readonly CompiledPlan[],
-  aggregates: readonly AnswerAggregateV2[]
+  aggregates: readonly AnswerAggregateV2[],
+  trigger_event_id: Id<"trg"> | null
 ): Promise<Result<DeliveryStageResult, ErrorEnvelope>> {
   const delivery = deps.delivery;
   if (delivery === undefined) {
@@ -2744,21 +2799,27 @@ async function runDeliveryStage(
     ) {
       continue;
     }
-    if (!judgedBasis(aggregate)) {
+    // A judged basis is the classic delivery gate. The audit-only plan has no
+    // judged basis by construction; it is admitted explicitly so the delivery
+    // audit row exists, and the port receives the reason to stay inert.
+    if (!judgedBasis(aggregate) && !entry.audit_only) {
       continue;
     }
     const prepared = await delivery.prepare({
       event,
       issue,
       aggregate,
-      pack: entry.pack
+      pack: entry.pack,
+      trigger_event_id,
+      ...(entry.audit_only ? { audit_only_reason: "semantic_judge_disabled" as const } : {})
     });
     if (!prepared.ok) {
       return err(prepared.error);
     }
     const created = await delivery.create({
       plan: prepared.value.plan,
-      content: prepared.value.content
+      content: prepared.value.content,
+      ...(prepared.value.pending === undefined ? {} : { pending: prepared.value.pending })
     });
     if (!created.ok) {
       return err(created.error);
@@ -2767,11 +2828,16 @@ async function runDeliveryStage(
     if (created.value.dedupe_hit) {
       continue;
     }
-    const enqueued = await delivery.enqueue(prepared.value.outbox);
-    if (!enqueued.ok) {
-      return err(enqueued.error);
+    // `create` stages the dispatch outbox row only when the reminder is on and
+    // it received a bindable pending entry. Without one there is no row for
+    // `enqueue` to observe, so this is not an error.
+    if (prepared.value.pending !== undefined) {
+      const enqueued = await delivery.enqueue(prepared.value.outbox);
+      if (!enqueued.ok) {
+        return err(enqueued.error);
+      }
+      effectKeys.push(enqueued.value);
     }
-    effectKeys.push(enqueued.value);
   }
   return ok({ delivery_ids: deliveryIds, outbox_effect_keys: effectKeys });
 }
@@ -2821,7 +2887,11 @@ export async function runOnlineDownstream(
     );
   const proceedWithoutDispatch =
     deps.dispatch?.mode === "enforce" && deterministicOnly;
-  if (bindings.length === 0 && !proceedWithoutDispatch) {
+  // An audit-only plan has no binding by construction (semantic judge off under
+  // shadow). It still runs the tail so the aggregate, decision and delivery
+  // audit row exist; the delivery port is told the reason and stages nothing.
+  const auditOnly = evd.value.some((entry) => entry.audit_only);
+  if (bindings.length === 0 && !proceedWithoutDispatch && !auditOnly) {
     note("evd.no_dispatchable_shard");
     return ok({
       status: "no_op",
@@ -2896,6 +2966,7 @@ export async function runOnlineDownstream(
     event,
     input.qp.issues,
     input.qp.plans,
+    evd.value,
     aggregated.value.aggregates
   );
   if (!decisions.ok) {
@@ -2909,7 +2980,8 @@ export async function runOnlineDownstream(
     input.qp.issues,
     input.qp.plans,
     evd.value,
-    aggregated.value.aggregates
+    aggregated.value.aggregates,
+    input.admitted.trigger_event_id
   );
   if (!delivery.ok) {
     return err(delivery.error);

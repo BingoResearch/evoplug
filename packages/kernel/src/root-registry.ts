@@ -170,7 +170,7 @@ interface RootRegistryDeps {
   readonly install_readiness?: InstallReadinessPort;
 }
 
-interface RootResolveInput {
+export interface RootResolveInput {
   readonly root_id: string;
   readonly request_id: string;
   readonly deadline_ms: number;
@@ -178,7 +178,7 @@ interface RootResolveInput {
 }
 
 /** Superset of `WriteApplyRootResolution` and CFG's `ResolvedRoot`. */
-interface RootResolution {
+export interface RootResolution {
   readonly root_id: string;
   readonly approved_root: string;
   readonly root_identity_pin: RootIdentityPin;
@@ -188,8 +188,10 @@ interface RootResolution {
 }
 
 /** FND resolver; structurally satisfies `RootResolver` and `WriteApplyRootResolverPort`. */
-interface RootRegistryResolver extends RootResolver, WriteApplyRootResolverPort {
+export interface RootRegistryResolver extends RootResolver, WriteApplyRootResolverPort {
   resolve(input: RootResolveInput): Promise<Result<RootResolution, ErrorEnvelope>>;
+  /** Same synchronous inspection/identity body as `resolve`. */
+  resolveSync(input: RootResolveInput): Result<RootResolution, ErrorEnvelope>;
 }
 
 interface RootResolverDeps {
@@ -1303,6 +1305,27 @@ export function createRootRegistry(deps: RootRegistryDeps): RootRegistry {
     if (entry === undefined) {
       return rootFieldFailure("E_ROOT_NOT_FOUND", "root_id", "not_registered");
     }
+    // Managed writes retain their root_registration row after detach as the FK
+    // anchor for write_intent/write_result. That retained row must not keep the
+    // root resolvable: read the managed state on every lookup so a revoke is
+    // effective both in this process and after a reboot. Install roots have no
+    // managed_root row, so the lookup leaves them unchanged.
+    let managedState: string | undefined;
+    try {
+      managedState = deps.connection
+        .prepare<{ state: string }>("SELECT state FROM managed_root WHERE root_id = :root_id")
+        .get({ root_id: rootId })?.state;
+    } catch {
+      return rootFailure(
+        "E_ROOT_UNAVAILABLE",
+        "root_resolve",
+        { kind: "storage", operation: "managed_root_state_read" },
+        "degraded"
+      );
+    }
+    if (managedState === "revoked") {
+      return rootFieldFailure("E_ROOT_NOT_FOUND", "root_id", "not_registered");
+    }
     return ok(entry);
   }
 
@@ -1410,9 +1433,7 @@ export function createRootResolver(deps: RootResolverDeps): RootRegistryResolver
   const monotonic = deps.monotonic ?? ((): number => performance.now());
   const auditNow = deps.now ?? ((): number => Date.now());
 
-  async function resolve(
-    input: RootResolveInput
-  ): Promise<Result<RootResolution, ErrorEnvelope>> {
+  function resolveSync(input: RootResolveInput): Result<RootResolution, ErrorEnvelope> {
     const started = monotonic();
     if (!Number.isSafeInteger(input.deadline_ms) || input.deadline_ms < 1) {
       return rootPlainFailure("E_DEADLINE_EXCEEDED", "root_resolve", "degraded");
@@ -1480,7 +1501,13 @@ export function createRootResolver(deps: RootResolverDeps): RootRegistryResolver
     });
   }
 
-  return { resolve };
+  async function resolve(
+    input: RootResolveInput
+  ): Promise<Result<RootResolution, ErrorEnvelope>> {
+    return resolveSync(input);
+  }
+
+  return { resolve, resolveSync };
 }
 
 function inspectRootForResolve(path: string): Result<LiveRootIdentity, ErrorEnvelope> {

@@ -281,6 +281,21 @@ function diagnosticsRef(blobs: Pick<BlobStore, "putSync">, text: string): string
   return stored.ok ? `blob://${stored.value.hash}#bytes=0-${stored.value.byte_length}` : "blob://sha256:0000000000000000000000000000000000000000000000000000000000000000#bytes=0-0";
 }
 
+/**
+ * Binary version from a real host readback.
+ *
+ * `binary_pin.binary_version` is `string | null`; the declared generation spec
+ * version is not a binary identity. An unparsed or explicitly unknown runtime
+ * value stays `null` so the pin never promotes a placeholder or design pin.
+ */
+function reportedBinaryVersion(hostVersion: unknown): string | null {
+  if (typeof hostVersion !== "string") {
+    return null;
+  }
+  const trimmed = hostVersion.trim();
+  return trimmed.length === 0 || trimmed.toLowerCase() === "unknown" ? null : trimmed;
+}
+
 export async function runGenerationProbe(
   input: GenerationProbeInput
 ): Promise<Result<GenerationProbeOutcome, ErrorEnvelope>> {
@@ -336,7 +351,7 @@ export async function runGenerationProbe(
       source_commit: null
     },
     binary_pin: {
-      binary_version: "backend_version" in spec ? String(spec.backend_version) : null,
+      binary_version: reportedBinaryVersion(input.host_version),
       binary_hash: binaryHash
     },
     adapter_version: "diagnostic",
@@ -714,13 +729,16 @@ export function attachedHosts(connection: SqliteConnection): readonly {
   const rows = connection
     .prepare<SqlRow>(
       `SELECT host_id, mode, config_space, adapter_id FROM adapter_registration
-        WHERE state = 'applied' ORDER BY host_id ASC, config_space ASC`
+        WHERE state = 'applied' ORDER BY host_id ASC, mode ASC, config_space ASC`
     )
     .all({});
   const seen = new Set<string>();
   const out: { host_id: string; mode: string; config_space: string; adapter_id: string }[] = [];
   for (const row of rows) {
-    const key = `${String(row["host_id"])}\u0000${String(row["config_space"])}`;
+    // Mode is part of the registration identity: the same host can attach the
+    // same config space more than once under different modes (print vs
+    // interactive), and each registration has to be detached on its own.
+    const key = `${String(row["host_id"])}\u0000${String(row["mode"])}\u0000${String(row["config_space"])}`;
     if (seen.has(key)) continue;
     seen.add(key);
     out.push({

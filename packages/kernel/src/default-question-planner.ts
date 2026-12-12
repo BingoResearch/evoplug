@@ -16,10 +16,12 @@ import {
   canonicalHash,
   err,
   isHash,
+  isRecord,
   isSourceRef,
   makeErrorEnvelope,
   objectDocumentId,
-  ok
+  ok,
+  toJsonValue
 } from "@evoplug/core";
 import type {
   Clock,
@@ -58,6 +60,7 @@ import type {
 import {
   createAcceptedAggregateReader,
   createEvidenceIndexSnapshotLoader,
+  isEvidenceIndexSnapshot,
   MAX_PROGRESS_CHECKPOINTS,
   MAX_PROGRESS_WATERMARK_SPAN
 } from "@evoplug/evidence";
@@ -79,6 +82,7 @@ import {
   expectedCommitRecords,
   insertCommitRecord,
   isErrorEnvelope,
+  journalFramePayloadHash,
   receiptRelativePath,
   recordFrameDurability,
   storageDetails,
@@ -95,6 +99,11 @@ import type {
 
 import { replayQpJournalFrame } from "./qp-recovery.js";
 import { createDefaultEvidenceReader } from "./default-evidence-reader.js";
+import { createDefaultQpPriorPlanReader } from "./default-qp-work-reader.js";
+import {
+  createDefaultQpIssueIdentityLookup,
+  createDefaultQpPendingWorkReader
+} from "./default-qp-pending-work-reader.js";
 import { createSourceRefPort } from "./source-ref-port.js";
 import type {
   OnlineCloseEvidenceDraft,
@@ -273,7 +282,7 @@ function createLedgerReadPort(
     listFactRows: async (q) =>
       ok(
         query(
-          "SELECT * FROM state_fact WHERE task_id = :task_id AND branch_id = :branch_id AND watermark <= :watermark",
+          "SELECT * FROM state_fact WHERE task_id = :task_id AND branch_id = :branch_id AND watermark <= :watermark AND stale = 0",
           q
         ) as never
       ),
@@ -282,7 +291,7 @@ function createLedgerReadPort(
         query(
           `SELECT * FROM fact_verification
             WHERE watermark <= :watermark
-              AND fact_id IN (SELECT fact_id FROM state_fact WHERE task_id = :task_id AND branch_id = :branch_id)`,
+              AND fact_id IN (SELECT fact_id FROM state_fact WHERE task_id = :task_id AND branch_id = :branch_id AND stale = 0)`,
           q
         ) as never
       ),
@@ -435,6 +444,7 @@ function visibleVerificationRows(
       `SELECT fv.* FROM fact_verification fv
         JOIN state_fact f ON f.fact_id = fv.fact_id
        WHERE f.task_id = :task_id AND f.branch_id = :branch_id
+         AND f.stale = 0
          AND fv.watermark <= :watermark
        ORDER BY fv.fact_id ASC, fv.verifier_ref ASC`
     )
@@ -452,6 +462,7 @@ function createFactReadPort(connection: SqliteConnection): EvidenceFactReadPort 
         .prepare<Row>(
           `SELECT * FROM state_fact
             WHERE task_id = :task_id AND branch_id = :branch_id AND watermark <= :watermark
+              AND stale = 0
             ORDER BY fact_id ASC`
         )
         .all({
@@ -467,13 +478,55 @@ function createFactReadPort(connection: SqliteConnection): EvidenceFactReadPort 
         list.push(view);
         byFact.set(view.fact_id, list);
       }
-      const facts: LedgerStateFactView[] = [];
+      const facts: EvidenceStateFactView[] = [];
       for (const row of factRows) {
         const view = buildStateFactView(row, byFact.get(row.fact_id) ?? []);
-        if (view !== null) facts.push(view);
+        if (view !== null) facts.push(evidenceFactFromLedgerView(view, row.truth_state));
       }
-      return facts as unknown as readonly EvidenceStateFactView[];
+      return facts;
     }
+  };
+}
+
+/**
+ * The Ledger view derives truth from valid verification records, so an
+ * unverified raw `claim`/`observed` fact is projected as `unknown`. EVD owns
+ * the `claim/observed -> observed` mapping and must receive the persisted raw
+ * state for exactly that case. Derived `verified`/`contradicted` always win,
+ * and a stored `verified`/`contradicted` without a valid proof is not trusted.
+ */
+function evidenceFactFromLedgerView(
+  view: LedgerStateFactView,
+  persisted: StateFactStateRow["truth_state"]
+): EvidenceStateFactView {
+  const truth_state =
+    view.truth_state === "unknown" && (persisted === "claim" || persisted === "observed")
+      ? persisted
+      : view.truth_state;
+  return {
+    schema_version: view.schema_version,
+    fact_id: view.fact_id,
+    binding: view.binding,
+    kind: view.kind,
+    subject: view.subject,
+    value: view.value,
+    truth_state,
+    stale: view.stale,
+    stale_reason: view.stale_reason,
+    source_ref: view.source_ref,
+    producer_ref: view.producer_ref,
+    verifier_ref: view.verifier_ref,
+    artifact_version: view.artifact_version,
+    observed_at: view.observed_at,
+    verifiers: view.verifiers.map(evidenceVerifierView),
+    row_version: view.row_version
+  };
+}
+
+function evidenceVerifierView(verifier: LedgerVerifierView): EvidenceVerifierView {
+  return {
+    ...verifier,
+    method_ref: verifier.method_ref === null ? null : toJsonValue(verifier.method_ref)
   };
 }
 
@@ -1194,7 +1247,10 @@ function createSyncQpCommitPort(options: {
               first_commit_seq: receipt.first_commit_seq,
               member_count: receipt.member_count,
               trusted_prefix_end: receipt.file_offset + receipt.frame_bytes,
-              updated_at: options.now()
+              updated_at: options.now(),
+              frame_offset: receipt.file_offset,
+              frame_bytes: receipt.frame_bytes,
+              frame_payload_hash: journalFramePayloadHash(payload)
             });
             const records = expectedCommitRecords({
               journal_id: receipt.journal_id,
@@ -1308,13 +1364,38 @@ function coreGaps(
   return mapped;
 }
 
+/**
+ * Core `recordJudgment` returns a plain `FailureCode` string except for the
+ * command-shape `E_SCHEMA` path, which carries a coded object. Normalize both
+ * here; an unrecognized entry becomes a typed `E_INTERNAL`, never the string
+ * `[object Object]`.
+ */
+function transitionFailureCode(error: unknown): string {
+  if (typeof error === "string") return error;
+  if (isRecord(error) && typeof error["code"] === "string") return error["code"];
+  return "E_INTERNAL";
+}
+
+function transitionFailureDetails(error: unknown): unknown {
+  if (isRecord(error) && Object.prototype.hasOwnProperty.call(error, "details")) {
+    return error["details"];
+  }
+  return undefined;
+}
+
 function transitionResult(
   _transitionId: string,
   result: Awaited<ReturnType<QuestionPlanner["recordJudgment"]>>
 ): QpTransitionResult {
   const mapped: QpTransitionResult = {
     status: result.status,
-    errors: result.errors.map((code) => ({ code }))
+    errors: result.errors.map((entry) => {
+      const code = transitionFailureCode(entry);
+      const details = transitionFailureDetails(entry);
+      return details === undefined
+        ? { code }
+        : { code, details };
+    })
   };
   return result.issue === undefined
     ? mapped
@@ -1389,9 +1470,100 @@ function goalChangeConfirmation(
   return null;
 }
 
-function createQpPlannerPort(planner: QuestionPlanner, connection: SqliteConnection): QpPlannerPort {
+function coverageReadFailure(error: unknown): ErrorEnvelope {
+  if (isErrorEnvelope(error)) return error;
+  if (typeof error === "object" && error !== null) {
+    const code = (error as { readonly code?: unknown }).code;
+    if (typeof code === "string") {
+      return makeErrorEnvelope({
+        code: code as ErrorEnvelope["code"],
+        category: "source",
+        message_key: "error.index.coverage_read",
+        stage: "issue_plan",
+        details: { kind: "none" }
+      });
+    }
+  }
+  return internalFailure("E_INTERNAL", "issue_plan");
+}
+
+/**
+ * Derives the D2 `coverage_gap` confirmation from the actual EVD snapshot.
+ *
+ * The proof uses the real `snapshot_id` (never the legacy coverage view key),
+ * only the missing entries for the issue's own requirement whose codes are
+ * already declared on the issue, and the frozen issue/missing source refs.
+ * No matching gap is `ok(null)` (no confirmation); a read/contract failure is
+ * a typed error and must not degrade to an empty proof.
+ */
+function coverageGapConfirmation(
+  evidence: LoadedEvidenceIndexSnapshot,
+  issue: Issue
+): Result<ConfirmationEvidence | null, ErrorEnvelope> {
+  const requirementId = issue.requirement_ids[0];
+  if (requirementId === undefined) {
+    return ok(null);
+  }
+  let coverage: ReturnType<LoadedEvidenceIndexSnapshot["getCoverageSnapshot"]>;
+  try {
+    coverage = evidence.getCoverageSnapshot({
+      binding: evidence.binding,
+      watermark: evidence.watermark
+    });
+  } catch (error) {
+    return err(coverageReadFailure(error));
+  }
+  const snapshotId = coverage.snapshot_id;
+  if (typeof snapshotId !== "string" || !/^coverage:[0-9a-f]{64}$/u.test(snapshotId)) {
+    return err(
+      makeErrorEnvelope({
+        code: "E_SCHEMA",
+        category: "schema",
+        message_key: "error.schema.invalid",
+        stage: "issue_plan",
+        details: {
+          kind: "field",
+          path: "coverage_snapshot_id",
+          rule: "coverage_snapshot_id"
+        }
+      })
+    );
+  }
+  const issueGapCodes = new Set(
+    issue.evidence_gap
+      .filter((gap) => gap.requirement_ids.includes(requirementId))
+      .map((gap) => gap.code)
+  );
+  const matched = coverage.missing.filter(
+    (entry) =>
+      entry.requirement_id === requirementId && issueGapCodes.has(entry.code)
+  );
+  if (matched.length === 0) {
+    return ok(null);
+  }
+  const missingCodes = [...new Set(matched.map((entry) => entry.code))].sort();
+  const sourceRefs = [
+    ...new Set([
+      ...issue.source_refs,
+      ...matched.flatMap((entry) => entry.source_refs)
+    ])
+  ].sort();
+  return ok({
+    kind: "coverage_gap",
+    coverage_snapshot_id: snapshotId,
+    source_refs: sourceRefs,
+    requirement_id: requirementId,
+    missing_codes: missingCodes
+  });
+}
+
+function createQpPlannerPort(
+  planner: QuestionPlanner,
+  connection: SqliteConnection,
+  evidence: LoadedEvidenceIndexSnapshot
+): QpPlannerPort {
   return {
-    deps: { evidence: planner.deps.evidence as unknown as LoadedEvidenceIndexSnapshot },
+    deps: { evidence },
     discover(input: QpDiscoveryInput): QpDiscoveryResult {
       const result = planner.discover({ ...input });
       return {
@@ -1404,6 +1576,36 @@ function createQpPlannerPort(planner: QuestionPlanner, connection: SqliteConnect
       let issue = planner.deps.issues.getIssue(input.issue.issue_id);
       if (issue === null) {
         return { status: "rejected", reason: "E_SCHEMA", issue_id: input.issue.issue_id };
+      }
+      // D2: a proposed `missing_requirement` is opened by a legal
+      // `coverage_gap` confirmation derived from the actual EVD coverage.
+      if (issue.state === "proposed" && issue.type === "missing_requirement") {
+        const derived = coverageGapConfirmation(evidence, issue);
+        if (!derived.ok) {
+          return {
+            status: "rejected",
+            reason: derived.error.code,
+            issue_id: issue.issue_id
+          };
+        }
+        if (derived.value !== null) {
+          const confirmed = planner.confirm({
+            transition_id: `confirm:${issue.issue_id}`,
+            issue_id: issue.issue_id,
+            expected_version: issue.issue_version,
+            confirmation: derived.value
+          });
+          if (confirmed.status === "rejected") {
+            return {
+              status: "rejected",
+              reason: confirmed.errors[0] ?? "E_SCHEMA",
+              issue_id: issue.issue_id
+            };
+          }
+          if (confirmed.status === "ok" && confirmed.issue !== undefined) {
+            issue = confirmed.issue;
+          }
+        }
       }
       // Discovery persists issues as `proposed`; the planner only plans an
       // open issue. A goal-change candidate is opened by the human correction
@@ -1433,6 +1635,31 @@ function createQpPlannerPort(planner: QuestionPlanner, connection: SqliteConnect
         policy_version: input.policy_version
       });
       if (result.status === "planned") {
+        // The local issue is the post-confirm projection. If planning advanced
+        // it (or a caller passed an older issue), re-read once and only accept
+        // the row when it still names this exact plan identity.
+        let committedIssue = issue;
+        if (committedIssue.issue_version !== result.plan.issue_version) {
+          const reread = planner.deps.issues.getIssue(issue.issue_id);
+          if (reread !== null) committedIssue = reread;
+        }
+        const projectedIssue =
+          committedIssue.issue_id === result.plan.issue_id &&
+          committedIssue.issue_key === result.plan.issue_key &&
+          committedIssue.issue_version === result.plan.issue_version
+            ? onlineIssue(committedIssue)
+            : undefined;
+        if (projectedIssue === undefined) {
+          return {
+            status: "rejected",
+            reason:
+              committedIssue.issue_id === result.plan.issue_id &&
+              committedIssue.issue_key === result.plan.issue_key
+                ? "E_VERSION_BINDING"
+                : "E_SCHEMA",
+            issue_id: input.issue.issue_id
+          };
+        }
         return {
           status: "planned",
           plan: onlinePlan(result.plan),
@@ -1440,7 +1667,8 @@ function createQpPlannerPort(planner: QuestionPlanner, connection: SqliteConnect
           // pipeline map stores only its lifecycle string. Casting the object
           // made the pack compiler compare an object against "active" and
           // report every plan as `E_EVIDENCE_PACK_STALE`.
-          plan_state: result.plan_state.state as unknown as OnlinePlanState
+          plan_state: result.plan_state.state as unknown as OnlinePlanState,
+          issue: projectedIssue
         };
       }
       if (result.status === "no_op") {
@@ -1716,6 +1944,17 @@ export async function createDefaultQuestionPlanner(
   const source = deps.connection as unknown as QpReadSource;
   const issues: IssueWriteRepository = createIssueRepository({ clock, commit, source });
   const plans: QuestionPlanRepository = createPlanRepository({ clock, commit, source });
+  // Durable prior-plan discovery for the supersede postcondition. The reader
+  // owns the SQL; the planner only consumes the typed page and re-reads each
+  // plan/state through this same repository.
+  const priorPlans = createDefaultQpPriorPlanReader({
+    connection: deps.connection,
+    plans
+  });
+  const issueIdentity = createDefaultQpIssueIdentityLookup({
+    connection: deps.connection,
+    issues
+  });
 
   const registryVersion = deps.registry_version ?? DEFAULT_QP_REGISTRY_VERSION;
   const registry = buildTemplateRegistry({ registry_version: registryVersion });
@@ -1734,6 +1973,8 @@ export async function createDefaultQuestionPlanner(
     sourceExpectations: sourcePorts.expectations,
     sources: sourcePorts.sources,
     aggregates: createAcceptedAggregatePort(deps.connection, deps.blob_store),
+    prior_plans: priorPlans,
+    issue_identity: issueIdentity,
     ...(options.signal === undefined ? {} : { signal: options.signal })
   });
   if (created.status === "rejected") {
@@ -1745,14 +1986,24 @@ export async function createDefaultQuestionPlanner(
   }
 
   const planner = created.planner;
+  const evidenceValue: unknown = planner.deps.evidence;
+  if (!isEvidenceIndexSnapshot(evidenceValue)) {
+    return err(contractEnvelope("E_INDEX_NOT_LOADED", "contract"));
+  }
+  const actualEvidence = evidenceValue;
   const detectorVersion = deps.detector_version ?? DEFAULT_QP_DETECTOR_VERSION;
   const plannerVersion = deps.planner_version ?? DEFAULT_QP_PLANNER_VERSION;
   const qp: QpPipelineDeps = {
-    planner: createQpPlannerPort(planner, deps.connection),
+    planner: createQpPlannerPort(planner, deps.connection, actualEvidence),
     registry: onlineRegistry,
     detector_version: detectorVersion,
     planner_version: plannerVersion,
-    progress_from_watermark: progressFrom
+    progress_from_watermark: progressFrom,
+    pending_work: createDefaultQpPendingWorkReader({
+      connection: deps.connection,
+      issues,
+      plans
+    })
   };
 
   return ok({

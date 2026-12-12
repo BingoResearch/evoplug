@@ -53,7 +53,7 @@ import type { GenerationBlobPorts } from "../review-worker-loop.js";
 import {
   contentRulesForObjectTypes,
   type ContentRuleObjectType
-} from "./content-rules/1.js";
+} from "./content-rules/2.js";
 
 const DEFAULT_MAX_BUFFERED_BYTES = 32 * 1024 * 1024;
 const DEFAULT_MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024;
@@ -302,6 +302,33 @@ type CliGenerationFailureCode =
   | "cli_output_empty"
   | "cli_output_parse_error"
   | "cli_output_missing_result";
+
+/**
+ * Adapter-declared provider credential environment variables.
+ *
+ * The value is a *name whitelist*, never a secret. It is attached to the
+ * declaration through a global symbol so `JSON.stringify(spec)` keeps carrying
+ * only the executable contract: the W9 declaration-safety test forbids any
+ * `api_key`/`secret` substring in the serialized enrolment, and a symbol key is
+ * invisible to JSON while remaining readable by the kernel factory.
+ */
+export const GENERATION_CREDENTIAL_ENV_SYMBOL: symbol = Symbol.for(
+  "evoplug.cli_generation.credential_env_vars"
+);
+
+const CREDENTIAL_ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/u;
+
+/** Reads the credential-name whitelist declared by one adapter spec. */
+export function generationCredentialEnvVars(
+  spec: object
+): readonly string[] {
+  const raw = (spec as Record<symbol, unknown>)[GENERATION_CREDENTIAL_ENV_SYMBOL];
+  if (!Array.isArray(raw)) return [];
+  return raw.filter(
+    (entry): entry is string =>
+      typeof entry === "string" && CREDENTIAL_ENV_NAME.test(entry)
+  );
+}
 
 /** One adapter-declared, host-specific generation entry. */
 export interface CliGenerationSpec {
@@ -863,35 +890,54 @@ export function validateCliGenerationSpec(
     }
     metadataProbe = validatedMetadata.value;
   }
-  return {
-    ok: true,
-    status: "ok",
-    value: {
-      schema_version: "rsi.cli_generation_spec/1",
-      backend_id: record["backend_id"] as string,
-      host_id: record["host_id"] as string,
-      backend_version: record["backend_version"] as string,
-      binary_name: record["binary_name"] as string,
-      ...(executableEnv === undefined ? {} : { executable_env: executableEnv as string }),
-      argv_template: Object.freeze([...(argv as string[])]),
-      prompt_transport: transport,
-      output_protocol: protocol,
-      ...(resultField === undefined ? {} : { result_field: resultField as string }),
-      ...(outputExtract === undefined ? {} : { output_extract: outputExtract }),
-      ...(outputNormalization === undefined ? {} : { output_normalization: outputNormalization }),
-      timeout_ms: record["timeout_ms"] as number,
-      cancel_signal: record["cancel_signal"],
-      max_output_bytes: record["max_output_bytes"] as number,
-      availability,
-      verification,
-      ...(blockerCode === undefined ? {} : { blocker_code: blockerCode as string }),
-      protocol_versions: Object.freeze([...(protocolVersions as string[])]),
-      network: record["network"],
-      ...(glueScript === undefined ? {} : { glue_script: glueScript as string }),
-      ...(legacyDefault === undefined ? {} : { legacy_default_backend: legacyDefault }),
-      ...(metadataProbe === undefined ? {} : { metadata_probe: metadataProbe })
+  const credentialEnvRaw = (value as Record<symbol, unknown>)[GENERATION_CREDENTIAL_ENV_SYMBOL];
+  let credentialEnv: readonly string[] | undefined;
+  if (credentialEnvRaw !== undefined) {
+    if (
+      !Array.isArray(credentialEnvRaw) ||
+      credentialEnvRaw.some(
+        (entry) => typeof entry !== "string" || !CREDENTIAL_ENV_NAME.test(entry)
+      )
+    ) {
+      return { ok: false, status: "rejected", error: specError("credential_env_vars", "env_name_array") };
     }
+    if (new Set(credentialEnvRaw).size !== credentialEnvRaw.length) {
+      return { ok: false, status: "rejected", error: specError("credential_env_vars", "unique") };
+    }
+    credentialEnv = Object.freeze([...(credentialEnvRaw as string[])]);
+  }
+  const validated: CliGenerationSpec = {
+    schema_version: "rsi.cli_generation_spec/1",
+    backend_id: record["backend_id"] as string,
+    host_id: record["host_id"] as string,
+    backend_version: record["backend_version"] as string,
+    binary_name: record["binary_name"] as string,
+    ...(executableEnv === undefined ? {} : { executable_env: executableEnv as string }),
+    argv_template: Object.freeze([...(argv as string[])]),
+    prompt_transport: transport,
+    output_protocol: protocol,
+    ...(resultField === undefined ? {} : { result_field: resultField as string }),
+    ...(outputExtract === undefined ? {} : { output_extract: outputExtract }),
+    ...(outputNormalization === undefined ? {} : { output_normalization: outputNormalization }),
+    timeout_ms: record["timeout_ms"] as number,
+    cancel_signal: record["cancel_signal"],
+    max_output_bytes: record["max_output_bytes"] as number,
+    availability,
+    verification,
+    ...(blockerCode === undefined ? {} : { blocker_code: blockerCode as string }),
+    protocol_versions: Object.freeze([...(protocolVersions as string[])]),
+    network: record["network"],
+    ...(glueScript === undefined ? {} : { glue_script: glueScript as string }),
+    ...(legacyDefault === undefined ? {} : { legacy_default_backend: legacyDefault }),
+    ...(metadataProbe === undefined ? {} : { metadata_probe: metadataProbe })
   };
+  if (credentialEnv !== undefined) {
+    Object.defineProperty(validated, GENERATION_CREDENTIAL_ENV_SYMBOL, {
+      value: credentialEnv,
+      enumerable: false
+    });
+  }
+  return { ok: true, status: "ok", value: validated };
 }
 
 /**

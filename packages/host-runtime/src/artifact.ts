@@ -77,6 +77,17 @@ export interface HostRuntimeConfigLog {
   readonly level: HostRuntimeLogLevel;
 }
 
+/**
+ * Instrumented argv written by attach for a process the host runtime may start.
+ * `kernel_launch` starts the kernel (`serve --idle-exit-ms ...`); `cli` is the
+ * user-facing `evolve` entry the host command reuses. Neither carries a
+ * credential: Jev material is read by the kernel from config or stdin.
+ */
+export interface HostRuntimeLaunch {
+  readonly argv: readonly string[];
+  readonly cwd?: string;
+}
+
 export interface HostRuntimeConfig {
   readonly schema_version: "rsi.host_runtime_config/1";
   readonly host_id: HostId;
@@ -92,6 +103,10 @@ export interface HostRuntimeConfig {
   readonly ipc: HostRuntimeConfigIpc;
   readonly behavior: HostRuntimeConfigBehavior;
   readonly log: HostRuntimeConfigLog;
+  /** Kernel argv attach wrote; absent on configs from older releases. */
+  readonly kernel_launch?: HostRuntimeLaunch;
+  /** `evolve` argv attach wrote for the host-side command; optional. */
+  readonly cli?: HostRuntimeLaunch;
   readonly created_at: number;
 }
 

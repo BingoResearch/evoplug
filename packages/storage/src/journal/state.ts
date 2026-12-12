@@ -1,5 +1,8 @@
 
+import type { Hash } from "@evoplug/core";
+
 import type { SqlRow, StatementSource } from "../types.js";
+import { recordFrameLocator } from "./locator.js";
 import type { JournalTailState } from "./reader.js";
 
 /** Persisted row of `journal_state`. */
@@ -28,6 +31,13 @@ interface FrameDurabilityInput {
   /** Defaults to `first_commit_seq - 1` for a fresh journal era. */
   readonly base_commit_seq?: number;
   readonly tail_state?: JournalTailState;
+  /**
+   * Exact frame location. Storage commit paths pass all three fields; callers
+   * that predate the locator omit all three and keep the old behavior.
+   */
+  readonly frame_offset?: number;
+  readonly frame_bytes?: number;
+  readonly frame_payload_hash?: Hash;
 }
 
 /** Reads one `journal_state` row. */
@@ -89,6 +99,30 @@ export function recordFrameDurability(
       tail_state: input.tail_state ?? "clean",
       updated_at: input.updated_at
     });
+
+  const locatorProvided =
+    input.frame_offset !== undefined ||
+    input.frame_bytes !== undefined ||
+    input.frame_payload_hash !== undefined;
+  if (locatorProvided) {
+    if (
+      input.frame_offset === undefined ||
+      input.frame_bytes === undefined ||
+      input.frame_payload_hash === undefined
+    ) {
+      throw new Error("journal frame locator fields must be provided together");
+    }
+    recordFrameLocator(source, {
+      journal_id: input.journal_id,
+      first_commit_seq: input.first_commit_seq,
+      member_count: input.member_count,
+      frame_bytes: input.frame_bytes,
+      frame_payload_hash: input.frame_payload_hash,
+      relative_path: input.relative_path,
+      frame_offset: input.frame_offset,
+      updated_at: input.updated_at
+    });
+  }
 }
 
 /**

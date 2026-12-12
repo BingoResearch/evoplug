@@ -169,9 +169,24 @@ export function createIssueRepository(options: IssueRepositoryOptions = {}): Iss
     return parsed as JsonValue;
   }
 
+  /**
+   * Current issue for write-guard/CAS reads.
+   *
+   * With a committed-read source the source is authoritative: a new repository
+   * instance starts with an empty cache and must see the persisted issue. Pure
+   * in-memory repositories keep their cache-only behavior.
+   */
+  function currentIssue(issue_id: string): Issue | null {
+    if (options.source === undefined) {
+      return issues.get(issue_id) ?? null;
+    }
+    const hydrated = hydrateDocument(issue_id, "issue");
+    return hydrated === null ? null : (hydrated as unknown as Issue);
+  }
+
   function currentVersion(issue_id: string): number {
-    const existing = issues.get(issue_id);
-    return existing === undefined ? UNSET_VERSION : existing.issue_version;
+    const existing = currentIssue(issue_id);
+    return existing === undefined || existing === null ? UNSET_VERSION : existing.issue_version;
   }
 
   function validateCommand(command: AppendIssueTransitionCommand): {
@@ -201,7 +216,7 @@ export function createIssueRepository(options: IssueRepositoryOptions = {}): Iss
         qpFailure("E_ISSUE_TRANSITION_ILLEGAL", "issue_transition", { event: command.event })
       );
     }
-    const existingIssue = issues.get(command.issue_id) ?? null;
+    const existingIssue = currentIssue(command.issue_id);
     if (command.from_state === "none") {
       if (existingIssue !== null) {
         throw new QpDomainError(

@@ -230,6 +230,56 @@ export function activateStandingEgressPolicy(
 }
 
 /**
+ * The policy versions currently marked active. A caller that activates a new
+ * policy can use this snapshot to undo the change.
+ */
+export function activeStandingEgressPolicyVersions(
+  connection: SqliteConnection
+): Result<readonly string[], ErrorEnvelope> {
+  const repository = policyRepository(connection);
+  const listed = repository.listByKind(POLICY_STORE, "egress_policy");
+  if (!listed.ok) return err(listed.error);
+  const versions: string[] = [];
+  for (const row of listed.value) {
+    const body = row.body as unknown as Record<string, unknown>;
+    if (body["active"] === 1) versions.push(String(body["policy_version"]));
+  }
+  return ok(versions);
+}
+
+/**
+ * Puts the active set back exactly where `activeStandingEgressPolicyVersions`
+ * found it. Rows activated after the snapshot become inactive; rows it
+ * recorded as active become active again.
+ */
+export function restoreStandingEgressPolicyActivation(
+  connection: SqliteConnection,
+  activeVersions: readonly string[],
+  now: number
+): Result<void, ErrorEnvelope> {
+  const repository = policyRepository(connection);
+  const listed = repository.listByKind(POLICY_STORE, "egress_policy");
+  if (!listed.ok) return err(listed.error);
+  const expected = new Set(activeVersions);
+  for (const row of listed.value) {
+    const body = row.body as unknown as Record<string, unknown>;
+    const version = String(body["policy_version"]);
+    const shouldBeActive = expected.has(version);
+    if ((body["active"] === 1) === shouldBeActive) continue;
+    const updated = repository.updateBody({
+      store: POLICY_STORE,
+      kind: "egress_policy",
+      key: version,
+      content_hash: body["policy_hash"] as Hash | null,
+      created_at: typeof body["created_at"] === "number" ? body["created_at"] : now,
+      body: { ...body, active: shouldBeActive ? 1 : 0 }
+    });
+    if (!updated.ok) return err(updated.error);
+  }
+  return ok(undefined);
+}
+
+/**
  * Resolves and builds the standing policy for `configure generation`.
  *
  * The explicit `--provider-endpoint` wins. Otherwise the host CLI's own

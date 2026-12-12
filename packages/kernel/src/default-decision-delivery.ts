@@ -42,6 +42,13 @@ import {
   type DeliveryRecord
 } from "@evoplug/delivery";
 import type { BlobStore, SqliteConnection } from "@evoplug/storage";
+import type { DeliveryPending } from "@evoplug/core/host";
+import {
+  buildObjectDocument,
+  buildObjectHead,
+  pendingDocumentJson,
+  toPendingEntryPhysicalRow
+} from "@evoplug/core/host";
 
 import { fieldError, internalError } from "./errors.js";
 import type { DecisionRecordPort, DeliveryPipelinePort } from "./online-pipeline.js";
@@ -75,6 +82,14 @@ interface DefaultDecisionDeliveryDeps {
   readonly blob_store: Pick<BlobStore, "verify">;
   readonly now: () => number;
   readonly commit: DecisionDeliveryCommitPort["commit"];
+  /**
+   * Opt-in reminder delivery, matching the documented product default. Only
+   * an explicit `true` stages the pending entry and its `delivery.dispatch`
+   * outbox row, so the runtime can reach `host_runtime_call(kind:"deliver")`.
+   * Omitted or `false` still records the durable delivery row for audit but
+   * stages neither.
+   */
+  readonly prompt_reminder?: boolean;
 }
 
 export type DefaultDeliveryCreateEnqueuePort = Pick<DeliveryPipelinePort, "create" | "enqueue">;
@@ -394,6 +409,115 @@ export function deliveryRow(record: DeliveryRecord): Record<string, JsonValue> {
   };
 }
 
+/**
+ * Projects the delivery pending entry in the same transaction and journal
+ * frame as the delivery row. Without it the runtime bridge has no binding and
+ * refuses the dispatch before it can create a host call.
+ */
+function insertDeliveryPending(tx: Tx, pending: DeliveryPending, now: number): void {
+  const binding: VersionBinding = {
+    task_id: pending.task_id as Id<"task">,
+    branch_id: pending.branch_id as Id<"br">,
+    input_epoch: pending.input_epoch,
+    goal_version: pending.goal_version,
+    config_version: pending.config_version,
+    watermark: 0
+  };
+  const documentJson = pendingDocumentJson(pending);
+  const document = buildObjectDocument({
+    owner: "host",
+    object_type: "pending_entry",
+    object_id: pending.pending_id,
+    revision: 1,
+    schema_version: "rsi.pending/1",
+    document: documentJson,
+    binding,
+    createdAt: now
+  });
+  const head = buildObjectHead({
+    owner: "host",
+    object_type: "pending_entry",
+    object_id: pending.pending_id,
+    revision: 1,
+    document: documentJson,
+    updated_at: now
+  });
+  const physical = toPendingEntryPhysicalRow(pending, binding.watermark, 1);
+  tx.prepare(
+    `INSERT INTO object_document (
+       document_id, object_id, owner, object_type, schema_version, revision, state,
+       task_id, branch_id, input_epoch, goal_version, config_version, watermark,
+       content_hash, canonical_json, created_at
+     ) VALUES (
+       :document_id, :object_id, 'host', 'pending_entry', 'rsi.pending/1', 1, 'recorded',
+       :task_id, :branch_id, :input_epoch, :goal_version, :config_version, :watermark,
+       :content_hash, :canonical_json, :created_at
+     )`
+  ).run({
+    document_id: document.document_id,
+    object_id: pending.pending_id,
+    task_id: pending.task_id,
+    branch_id: pending.branch_id,
+    input_epoch: pending.input_epoch,
+    goal_version: pending.goal_version,
+    config_version: pending.config_version,
+    watermark: binding.watermark,
+    content_hash: document.content_hash,
+    canonical_json: document.canonical_json,
+    created_at: now
+  });
+  tx.prepare(
+    `INSERT INTO object_head (
+       object_id, owner, object_type, revision, document_id, state, content_hash,
+       row_version, updated_at
+     ) VALUES (:object_id, 'host', 'pending_entry', 1, :document_id, 'recorded',
+               :content_hash, 1, :updated_at)`
+  ).run({
+    object_id: pending.pending_id,
+    document_id: head.document_id,
+    content_hash: head.content_hash,
+    updated_at: now
+  });
+  tx.prepare(
+    `INSERT INTO pending_entry (
+       pending_id, owner, object_type, row_version, record_state, pending_key, kind,
+       pending_state, task_id, branch_id, input_epoch, goal_version, config_version,
+       watermark, host_id, mode, config_space, trigger_event_id, deadline_at, attempt,
+       created_at, updated_at, session_ref, boundary_event_ref, delivery_target_hash,
+       boundary_key, review_job_id, source_refs_json, content_hash
+     ) VALUES (
+       :pending_id, 'host', 'pending_entry', 1, 'recorded', :pending_key, 'delivery',
+       :pending_state, :task_id, :branch_id, :input_epoch, :goal_version, :config_version,
+       :watermark, :host_id, :mode, :config_space, :trigger_event_id, :deadline_at, :attempt,
+       :created_at, :updated_at, :session_ref, :boundary_event_ref, :delivery_target_hash,
+       NULL, NULL, :source_refs_json, :content_hash
+     )`
+  ).run({
+    pending_id: physical.pending_id,
+    pending_key: physical.pending_key,
+    pending_state: physical.pending_state,
+    task_id: physical.task_id,
+    branch_id: physical.branch_id,
+    input_epoch: physical.input_epoch,
+    goal_version: physical.goal_version,
+    config_version: physical.config_version,
+    watermark: physical.watermark,
+    host_id: physical.host_id,
+    mode: physical.mode,
+    config_space: physical.config_space,
+    trigger_event_id: physical.trigger_event_id,
+    deadline_at: physical.deadline_at,
+    attempt: physical.attempt,
+    created_at: physical.created_at,
+    updated_at: physical.updated_at,
+    session_ref: physical.session_ref,
+    boundary_event_ref: physical.boundary_event_ref,
+    delivery_target_hash: physical.delivery_target_hash,
+    source_refs_json: physical.source_refs_json,
+    content_hash: physical.content_hash
+  });
+}
+
 export function insertDeliveryHistory(
   tx: Tx,
   record: DeliveryRecord,
@@ -484,6 +608,20 @@ function stagedOutboxConflict(rule: string): ErrorEnvelope {
   return fieldError("outbox.effect_key", rule, "E_IDEMPOTENCY_CONFLICT");
 }
 
+/**
+ * The runtime bridge only binds a dispatch when its pending entry still names
+ * this delivery and is pending. Staging the outbox without that binding makes
+ * the worker retry `E_CAPABILITY` until the row dead-letters, so the pending
+ * entry and the outbox row are written together or not at all.
+ */
+function pendingBindsDelivery(pending: DeliveryPending, deliveryId: string): boolean {
+  return (
+    pending.kind === "delivery" &&
+    pending.state === "pending" &&
+    pending.delivery_id === deliveryId
+  );
+}
+
 /* ------------------------------------------------------------------ */
 /* Factory                                                            */
 /* ------------------------------------------------------------------ */
@@ -496,6 +634,7 @@ export function createDefaultDecisionDeliveryService(
   async function create(input: {
     readonly plan: DeliveryPlan;
     readonly content: DeliveryContentCheck;
+    readonly pending?: DeliveryPending;
   }): Promise<Result<DeliveryCreateResult, ErrorEnvelope>> {
     const planResult = parseDeliveryPlan(input.plan);
     if (!planResult.ok) return planResult;
@@ -517,6 +656,37 @@ export function createDefaultDecisionDeliveryService(
       hash_matches:
         input.content.hash_matches && verified.ok && verified.value.hash_matches
     };
+    // Reminder dedupe is keyed by requirement id set + evidence hash, not by
+    // the broader delivery dedupe key: the same unmet requirement with the same
+    // hard evidence must not be injected twice across plans or issues. It is
+    // scoped to the plan's own task and branch, because a fork inherits the
+    // requirement ids while starting a new session: a reminder delivered on
+    // the source branch must not suppress the forked branch's own reminder. It
+    // runs only after the content is verified so a missing blob still fails
+    // closed.
+    if (plan.requirement_ids.length > 0 && content.retrievable && content.hash_matches) {
+      const sameFact = oneRow<Row>(
+        connection,
+        `SELECT * FROM delivery
+          WHERE task_id = :task_id
+            AND branch_id = :branch_id
+            AND requirement_ids_json = :requirement_ids_json
+            AND evidence_hash = :evidence_hash
+          ORDER BY created_at DESC LIMIT 1`,
+        {
+          task_id: plan.task_id,
+          branch_id: plan.branch_id,
+          requirement_ids_json: canonicalJsonText(plan.requirement_ids as unknown as JsonValue),
+          evidence_hash: plan.evidence_hash
+        }
+      );
+      if (sameFact !== null) {
+        const delivery = deliveryFromRow(sameFact);
+        if (delivery !== null) {
+          return ok({ delivery, dedupe_hit: true });
+        }
+      }
+    }
     const created = createDelivery({
       plan,
       existing: existingResult.value,
@@ -569,7 +739,17 @@ export function createDefaultDecisionDeliveryService(
            )`
         ).run(asSqlParams(row));
         insertDeliveryHistory(tx, delivery, eventId, "created", now(), delivery.content_ref);
-        insertOutboxRow(tx, dispatchOutbox, now());
+        // `prompt_reminder` is off unless explicitly enabled, and a dispatch
+        // without a bindable pending entry can only fail in the runtime
+        // bridge. Write the pending entry and its outbox row as one unit.
+        if (
+          deps.prompt_reminder === true &&
+          input.pending !== undefined &&
+          pendingBindsDelivery(input.pending, delivery.delivery_id)
+        ) {
+          insertDeliveryPending(tx, input.pending, now());
+          insertOutboxRow(tx, dispatchOutbox, now());
+        }
       }
     });
     if (!journaled.ok) return journaled;

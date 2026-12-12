@@ -7,10 +7,10 @@
  * the host inside the kernel.
  *
  * OpenCode 2.1.4 discovers named-export plugins in
- * `$XDG_CONFIG_HOME/opencode/plugin`; attach writes the single-file
- * `evoplug.js` artifact into that directory. The kernel re-hashes the
- * installed artifact and mounts those exact bytes at the same discovery path,
- * with an isolated XDG config home and an `@ai-sdk/openai-compatible` provider
+ * `$OPENCODE_CONFIG_DIR/plugin`; attach writes the single-file `evoplug.js`
+ * artifact into that directory. The kernel re-hashes the installed artifact
+ * and mounts those exact bytes at the same discovery path, with an isolated
+ * config root and an `@ai-sdk/openai-compatible` provider
  * pointing at the kernel capture endpoint.
  */
 
@@ -68,10 +68,13 @@ export const openCodeProbeSpec: AdapterProbeSpec = defineAdapterProbeSpec({
       ],
       env: {
         HOME: "{setup_dir}/home",
+        TMPDIR: "{setup_dir}/tmp",
         XDG_CONFIG_HOME: "{setup_dir}/xdg",
         XDG_DATA_HOME: "{setup_dir}/data",
         XDG_STATE_HOME: "{setup_dir}/state",
         XDG_CACHE_HOME: "{setup_dir}/cache",
+        OPENCODE_CONFIG_DIR: "{setup_dir}/opencode",
+        OPENCODE_MODELS_PATH: "{setup_dir}/opencode/models",
         OPENAI_API_KEY: "local-probe",
         NO_COLOR: "1",
         EVOPLUG_PROBE_SESSION_MODE: "ephemeral",
@@ -79,12 +82,14 @@ export const openCodeProbeSpec: AdapterProbeSpec = defineAdapterProbeSpec({
       },
       setup_files: [
         { path: "home/.keep", content: "" },
+        { path: "tmp/.keep", content: "" },
         { path: "data/.keep", content: "" },
         { path: "state/.keep", content: "" },
         { path: "cache/.keep", content: "" },
-        { path: "xdg/opencode/opencode.json", content: CONFIG },
+        { path: "opencode/opencode.json", content: CONFIG },
+        { path: "opencode/models/.keep", content: "" },
         {
-          path: "xdg/opencode/package.json",
+          path: "opencode/package.json",
           content: `${JSON.stringify(
             { dependencies: { "@opencode-ai/plugin": OPENCODE_VERSION }, type: "module" },
             null,
@@ -92,7 +97,7 @@ export const openCodeProbeSpec: AdapterProbeSpec = defineAdapterProbeSpec({
           )}\n`
         },
         {
-          path: "xdg/opencode/node_modules/@opencode-ai/plugin/package.json",
+          path: "opencode/node_modules/@opencode-ai/plugin/package.json",
           content: `${JSON.stringify(
             {
               name: "@opencode-ai/plugin",
@@ -105,13 +110,13 @@ export const openCodeProbeSpec: AdapterProbeSpec = defineAdapterProbeSpec({
           )}\n`
         },
         {
-          path: "xdg/opencode/node_modules/@opencode-ai/plugin/index.js",
+          path: "opencode/node_modules/@opencode-ai/plugin/index.js",
           content: "export {};\n"
         }
       ],
       // Attach writes the artifact directory contents directly into the
       // plugin directory; `evoplug.js` is the named-export entry.
-      artifact_mount: "xdg/opencode/plugin",
+      artifact_mount: "opencode/plugin",
       timeout_ms: 28_000
     },
     load_check: { boundaries: ["new_session", "restart"] }

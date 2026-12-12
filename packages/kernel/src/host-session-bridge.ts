@@ -95,6 +95,19 @@ const DETAILS = Object.freeze({
   max_attestation_age_ms: MAX_ATTESTATION_AGE_MS
 });
 
+/**
+ * Candidate confirmation mode gate. A runtime that detects a real TUI reports
+ * `interactive` even when the candidate was registered under the adapter's
+ * non-interactive default; that one widening is accepted here and in the
+ * `host.runtime.ready` binding check. Every other mismatch stays strict.
+ */
+export function confirmationSessionModeCompatible(
+  sessionMode: string,
+  registeredMode: string
+): boolean {
+  return sessionMode === registeredMode || sessionMode === "interactive";
+}
+
 export interface HostSessionBridgeDeps {
   readonly connection: SqliteConnection;
   readonly home: string;
@@ -460,7 +473,7 @@ export function createHostSessionBridge(deps: HostSessionBridgeDeps): HostSessio
     const bindingKey = capabilityBindingKey(binding);
     const existing = readCapability(bindingKey);
     if (existing !== null) return existing;
-    const capabilityId = `cap:${canonicalHash({ binding_key: bindingKey, name: CAPABILITY_NAME, created_at: deps.now() }).slice("sha256:".length, "sha256:".length + 26)}` as Id<"cap">;
+    const capabilityId = newId("cap", deps.now());
     const record = {
       schema_version: "rsi.capability/2",
       capability_id: capabilityId,
@@ -965,7 +978,14 @@ export function createHostSessionBridge(deps: HostSessionBridgeDeps): HostSessio
       process.stderr.write(`evoplug kernel: candidate_arm_candidates count=${String(candidates.length)}\n`);
     }
     for (const candidate of candidates) {
-      if (candidate.mode !== input.session.mode) continue;
+      // A runtime that detects a real TUI reports mode=interactive even when
+      // the attach registration (and therefore the candidate row) used the
+      // adapter's non-interactive default. The confirmation surface is the
+      // same host UI, so accept the candidate in that case. A non-interactive
+      // session still requires an exact mode match.
+      if (!confirmationSessionModeCompatible(input.session.mode, candidate.mode)) {
+        continue;
+      }
       if (candidate.config_space !== input.session.config_space) continue;
       const root = candidateRoot(deps.connection, candidate);
       if (!root.ok) {

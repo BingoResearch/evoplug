@@ -12,6 +12,8 @@
 
 import { spawn, } from "node:child_process";
 import { lstat, readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 import { type ErrorDetails, type ErrorEnvelope, type JsonValue, type Result } from "@evoplug/core";
 import {
@@ -25,7 +27,7 @@ import {
   makeErrorEnvelope,
   newId
 } from "@evoplug/core";
-import { IpcClient, readEndpointDescriptor } from "@evoplug/ipc";
+import { IpcClient, readEndpointDescriptor, socketPathFits, socketPathLimit } from "@evoplug/ipc";
 import type { ParsedCommand } from "./args.js";
 import { optionFlag } from "./args.js";
 import type { CliEnvironment } from "./support.js";
@@ -152,6 +154,7 @@ const LOCAL_CLI_REQUEST_SCHEMA: "rsi.local_cli_request/1" = "rsi.local_cli_reque
 const LOCAL_CLI_RESULT_SCHEMA: "rsi.local_cli_result/1" = "rsi.local_cli_result/1";
 const LOCAL_CLI_MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
 const MAX_CREDENTIAL_REF_BYTES = 4096;
+const MAX_SECRET_BYTES = 32 * 1024;
 
 type LocalCliOptionValue = string | true;
 
@@ -200,6 +203,21 @@ function readErrorDetails(value: unknown): ErrorDetails | null {
       const expectedHash = value["expected_hash"];
       if (typeof currentHash === "string" && typeof expectedHash === "string" && isHash(currentHash) && isHash(expectedHash)) {
         return { kind: "conflict", current_hash: currentHash, expected_hash: expectedHash };
+      }
+      return null;
+    }
+    case "idempotency": {
+      const key = value["key"];
+      const existingHash = value["existing_hash"];
+      const incomingHash = value["incoming_hash"];
+      if (
+        typeof key === "string" &&
+        typeof existingHash === "string" &&
+        typeof incomingHash === "string" &&
+        isHash(existingHash) &&
+        isHash(incomingHash)
+      ) {
+        return { kind: "idempotency", key, existing_hash: existingHash, incoming_hash: incomingHash };
       }
       return null;
     }
@@ -482,6 +500,425 @@ export async function readCredentialRefFromStdin(): Promise<Result<string, Error
   return { ok: true, status: "ok", value: text };
 }
 
+/**
+ * Reads the `setup jev --jev-key-stdin` value. Unlike `--credential-stdin`
+ * this is the key itself: it is forwarded to the kernel bridge only inside the
+ * internal request, and the kernel writes it to the 0600 key file. It is never
+ * printed, logged or placed in argv.
+ */
+export async function readJevKeyFromStdin(): Promise<Result<string, ErrorEnvelope>> {
+  const chunks: Buffer[] = [];
+  let bytes = 0;
+  try {
+    for await (const chunk of process.stdin) {
+      const buffer = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+      bytes += buffer.length;
+      if (bytes > MAX_SECRET_BYTES) {
+        return {
+          ok: false,
+          status: "rejected",
+          error: cliFieldError("--jev-key-stdin", "secret_too_long")
+        };
+      }
+      chunks.push(buffer);
+    }
+  } catch {
+    return {
+      ok: false,
+      status: "rejected",
+      error: cliFieldError("--jev-key-stdin", "stdin_unreadable")
+    };
+  }
+  const text = Buffer.concat(chunks).toString("utf8").replace(/\r?\n$/u, "");
+  if (text.length === 0) {
+    return {
+      ok: false,
+      status: "rejected",
+      error: cliFieldError("--jev-key-stdin", "empty_secret")
+    };
+  }
+  if (/[\r\n]/u.test(text)) {
+    return {
+      ok: false,
+      status: "rejected",
+      error: cliFieldError("--jev-key-stdin", "single_line_required")
+    };
+  }
+  return { ok: true, status: "ok", value: text };
+}
+
+interface ReleaseManifest {
+  readonly host?: unknown;
+}
+
+type PackageHost =
+  | { readonly kind: "missing"; readonly root: string }
+  | { readonly kind: "invalid"; readonly root: string; readonly reason: string }
+  | { readonly kind: "ok"; readonly host: string; readonly root: string };
+
+/**
+ * Resolves the host named by a release package's `MANIFEST.json`.
+ *
+ * `bin/evolve` runs `apps/cli/dist/main.js`, so the package root is three
+ * directories above this module. A development checkout has no MANIFEST and
+ * requires an explicit `evolve setup <host>`; a MANIFEST that exists but does
+ * not name a host is a broken package, not a development checkout, and must be
+ * reported instead of silently degrading to "no packaged host".
+ */
+async function readPackageHost(): Promise<PackageHost> {
+  const root = fileURLToPath(new URL("../../../", import.meta.url));
+  const manifestUrl = new URL("../../../MANIFEST.json", import.meta.url);
+  let text: string;
+  try {
+    text = await readFile(manifestUrl, "utf8");
+  } catch (error) {
+    const code = isRecord(error) && typeof error["code"] === "string" ? error["code"] : "";
+    return code === "ENOENT"
+      ? { kind: "missing", root }
+      : { kind: "invalid", root, reason: "unreadable_manifest" };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { kind: "invalid", root, reason: "invalid_json" };
+  }
+  if (!isRecord(parsed)) {
+    return { kind: "invalid", root, reason: "manifest_not_object" };
+  }
+  const host = (parsed as ReleaseManifest).host;
+  if (typeof host !== "string" || host.length === 0) {
+    return { kind: "invalid", root, reason: "host_missing" };
+  }
+  return { kind: "ok", host, root };
+}
+
+export const JEV_DEFAULT_ENDPOINT =
+  "https://openrouter.ai/api/v1/chat/completions";
+export const JEV_DEFAULT_MODEL = "openai/gpt-4.1-nano";
+
+export interface JevSetupPrompt {
+  question(message: string): Promise<string>;
+  /** Must not echo the answer. */
+  secret(message: string): Promise<string>;
+}
+
+export interface JevSetupResolution {
+  readonly configure: boolean;
+  readonly endpoint?: string;
+  readonly model?: string;
+  readonly key?: string;
+}
+
+/**
+ * Resolves the Jev answers for `setup` (optional) and `setup jev` (explicit).
+ *
+ * Interactive: URL and model default to OpenRouter's chat path and
+ * `openai/gpt-4.1-nano`; the key prompt is hidden. `setup` may decline the
+ * whole step. Non-interactive: `setup` configures only with `--yes` plus a
+ * credential source; `setup jev` keeps its required flags.
+ */
+export async function resolveJevSetupAnswers(input: {
+  readonly command: "setup" | "setup_jev";
+  readonly interactive: boolean;
+  readonly yes: boolean;
+  readonly skip_jev: boolean;
+  readonly endpoint: string | null;
+  readonly model: string | null;
+  readonly key: string | null;
+  readonly credential_env: string | null;
+  readonly prompt: JevSetupPrompt;
+}): Promise<Result<JevSetupResolution, ErrorEnvelope>> {
+  const fallback = {
+    endpoint: input.endpoint ?? JEV_DEFAULT_ENDPOINT,
+    model: input.model ?? JEV_DEFAULT_MODEL
+  };
+  if (input.command === "setup" && input.skip_jev) {
+    return { ok: true, status: "ok", value: { configure: false } };
+  }
+  if (!input.interactive) {
+    if (input.command === "setup_jev") {
+      // Required flags are validated by the kernel; do not invent defaults
+      // for a non-interactive invocation.
+      return {
+        ok: true,
+        status: "ok",
+        value: {
+          configure: true,
+          ...(input.endpoint === null ? {} : { endpoint: input.endpoint }),
+          ...(input.model === null ? {} : { model: input.model }),
+          ...(input.key === null ? {} : { key: input.key })
+        }
+      };
+    }
+    if (!input.yes) {
+      return { ok: true, status: "ok", value: { configure: false } };
+    }
+    const hasCredential = input.key !== null || input.credential_env !== null;
+    return {
+      ok: true,
+      status: "ok",
+      value: hasCredential
+        ? { configure: true, ...fallback, ...(input.key === null ? {} : { key: input.key }) }
+        : { configure: false }
+    };
+  }
+  if (input.command === "setup") {
+    const answer = (await input.prompt.question("配置 Jev？[Y/n] ")).trim().toLowerCase();
+    if (answer === "n" || answer === "no") {
+      return { ok: true, status: "ok", value: { configure: false } };
+    }
+  }
+  const endpointAnswer = input.endpoint === null
+    ? (await input.prompt.question(`Jev endpoint [${JEV_DEFAULT_ENDPOINT}] `)).trim()
+    : input.endpoint;
+  const modelAnswer = input.model === null
+    ? (await input.prompt.question(`Jev model [${JEV_DEFAULT_MODEL}] `)).trim()
+    : input.model;
+  const endpoint = endpointAnswer.length === 0 ? JEV_DEFAULT_ENDPOINT : endpointAnswer;
+  const model = modelAnswer.length === 0 ? JEV_DEFAULT_MODEL : modelAnswer;
+  let key = input.key;
+  if (key === null && input.credential_env === null) {
+    const secret = (await input.prompt.secret("Jev key（隐藏输入，留空跳过）：")).trim();
+    key = secret.length === 0 ? null : secret;
+  }
+  if (key === null && input.credential_env === null) {
+    if (input.command === "setup_jev") {
+      return {
+        ok: false,
+        status: "rejected",
+        error: cliFieldError("--jev-key-stdin", "missing_credential_source")
+      };
+    }
+    return { ok: true, status: "ok", value: { configure: false } };
+  }
+  return {
+    ok: true,
+    status: "ok",
+    value: {
+      configure: true,
+      endpoint,
+      model,
+      ...(key === null ? {} : { key })
+    }
+  };
+}
+
+/** Raw-mode prompt that never echoes the typed key. */
+async function promptHidden(message: string): Promise<string> {
+  const stdin = process.stdin;
+  if (!stdin.isTTY) return "";
+  process.stdout.write(message);
+  return await new Promise((resolve, reject) => {
+    const wasRaw = stdin.isRaw === true;
+    let value = "";
+    const cleanup = (): void => {
+      stdin.off("data", onData);
+      stdin.setRawMode?.(wasRaw);
+      stdin.pause();
+    };
+    const finish = (): void => {
+      cleanup();
+      process.stdout.write("\n");
+      resolve(value);
+    };
+    const onData = (chunk: Buffer | string): void => {
+      const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      for (const character of text) {
+        if (character === "\u0003") {
+          cleanup();
+          process.stdout.write("\n");
+          reject(new Error("cancelled"));
+          return;
+        }
+        if (character === "\r" || character === "\n") {
+          finish();
+          return;
+        }
+        if (character === "\u007f" || character === "\b") {
+          value = value.slice(0, -1);
+          continue;
+        }
+        value += character;
+      }
+    };
+    stdin.setRawMode?.(true);
+    stdin.resume();
+    stdin.on("data", onData);
+  });
+}
+
+function defaultJevPrompt(): JevSetupPrompt {
+  return {
+    async question(message: string): Promise<string> {
+      const rl = createInterface({ input: process.stdin, output: process.stdout });
+      try {
+        return await rl.question(message);
+      } finally {
+        rl.close();
+      }
+    },
+    secret: promptHidden
+  };
+}
+
+function stringOf(parsed: ParsedCommand, name: string): string | null {
+  const value = parsed.options.get(name);
+  return typeof value === "string" ? value : null;
+}
+
+async function readStdinKeyIfRequested(
+  parsed: ParsedCommand
+): Promise<Result<string | null, ErrorEnvelope>> {
+  if (!optionFlag(parsed, "jev-key-stdin")) return { ok: true, status: "ok", value: null };
+  if (process.stdin.isTTY) {
+    return {
+      ok: false,
+      status: "rejected",
+      error: cliFieldError("--jev-key-stdin", "stdin_is_tty")
+    };
+  }
+  const key = await readJevKeyFromStdin();
+  return key.ok ? { ok: true, status: "ok", value: key.value } : key;
+}
+
+async function applyJevAnswers(
+  parsed: ParsedCommand,
+  resolution: JevSetupResolution
+): Promise<ParsedCommand> {
+  const options = new Map(parsed.options);
+  if (resolution.configure) {
+    if (resolution.endpoint !== undefined) options.set("jev-endpoint", resolution.endpoint);
+    if (resolution.model !== undefined) options.set("jev-model", resolution.model);
+    if (resolution.key !== undefined) options.set("jev-key-stdin", resolution.key);
+  } else {
+    // A Boolean flag left behind after a declined Jev step would be forwarded
+    // to the bridge as if a key source had been chosen. The key itself, when
+    // stdin supplied one, has already been consumed exactly once.
+    options.delete("jev-key-stdin");
+  }
+  return { ...parsed, options };
+}
+
+/**
+ * `evolve setup [<host>]` fills the host and the packaged artifact directory
+ * before the kernel bridge runs, then resolves the optional Jev step.
+ * `evolve setup jev` resolves the same defaults and prompts.
+ */
+async function prepareSetupArguments(parsed: ParsedCommand): Promise<Result<ParsedCommand, ErrorEnvelope>> {
+  const isSetupJev = parsed.spec.id === "setup.jev";
+  if (parsed.spec.id !== "setup" && !isSetupJev) {
+    return { ok: true, status: "ok", value: parsed };
+  }
+  // `--skip-jev` means the key cannot be used, so stdin is not consumed at
+  // all. Supplying both flags is contradictory: report it instead of reading
+  // and silently dropping a piped secret.
+  const skipJev = !isSetupJev && optionFlag(parsed, "skip-jev");
+  if (skipJev && optionFlag(parsed, "jev-key-stdin")) {
+    return {
+      ok: false,
+      status: "rejected",
+      error: cliFieldError("--skip-jev", "conflicts_with_jev_key_stdin")
+    };
+  }
+  const stdinKey: Result<string | null, ErrorEnvelope> = skipJev
+    ? { ok: true, status: "ok", value: null }
+    : await readStdinKeyIfRequested(parsed);
+  if (!stdinKey.ok) return stdinKey;
+  const interactive = process.stdin.isTTY === true && !optionFlag(parsed, "yes");
+  const answers = await resolveJevSetupAnswers({
+    command: isSetupJev ? "setup_jev" : "setup",
+    interactive,
+    yes: optionFlag(parsed, "yes"),
+    skip_jev: skipJev,
+    endpoint: stringOf(parsed, isSetupJev ? "jev-endpoint" : "jev-endpoint"),
+    model: stringOf(parsed, "jev-model"),
+    key: stdinKey.value,
+    credential_env: stringOf(parsed, "credential-env"),
+    prompt: defaultJevPrompt()
+  });
+  if (!answers.ok) return answers;
+  const withJev = await applyJevAnswers(parsed, answers.value);
+  if (!isSetupJev) {
+    if (!interactive && !answers.value.configure && stdinKey.value !== null && !optionFlag(parsed, "yes")) {
+      // Silently dropping a piped key hides the real problem: the non-interactive
+      // path only configures Jev under `--yes`.
+      return {
+        ok: false,
+        status: "rejected",
+        error: cliFieldError("--yes", "required_with_jev_key_stdin")
+      };
+    }
+    const explicit = withJev.positionals[0];
+    const pkg = await readPackageHost();
+    if (pkg.kind === "invalid") {
+      return {
+        ok: false,
+        status: "rejected",
+        error: cliFieldError("MANIFEST.json", `invalid_release_package:${pkg.reason}`)
+      };
+    }
+    const host = explicit ?? (pkg.kind === "ok" ? pkg.host : null);
+    if (host === null || host.length === 0) {
+      return {
+        ok: false,
+        status: "rejected",
+        error: cliFieldError("host", "host_required_outside_release_package")
+      };
+    }
+    const positionals = explicit === undefined ? [host] : [...withJev.positionals];
+    const options = new Map(withJev.options);
+    if (!options.has("artifact-dir")) {
+      const runtimeDir = join(pkg.root, "runtime", host);
+      const runtimeReady = await probePath(runtimeDir).then((probe) => probe.kind === "directory");
+      if (!runtimeReady && explicit === undefined) {
+        // A release package always ships `runtime/<host>`; its absence means
+        // the tarball is incomplete, not that the user forgot a flag.
+        return {
+          ok: false,
+          status: "rejected",
+          error: cliFieldError("runtime", `release_package_missing_runtime:${host}`)
+        };
+      }
+      if (runtimeReady) {
+        options.set("artifact-dir", runtimeDir);
+      }
+    }
+    return {
+      ok: true,
+      status: "ok",
+      value: { ...withJev, positionals, options }
+    };
+  }
+  return { ok: true, status: "ok", value: withJev };
+}
+
+/**
+ * Interactive uninstall confirmation. `--yes` skips it; the skill question
+ * defaults to keeping adopted skills, matching the kernel default.
+ */
+async function promptUninstall(parsed: ParsedCommand): Promise<ParsedCommand | null> {
+  if (optionFlag(parsed, "yes") || !process.stdin.isTTY) {
+    return parsed;
+  }
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    const keep = (await rl.question("保留已采纳的 skill？[Y/n] ")).trim().toLowerCase();
+    const confirm = (await rl.question("确认停止 serve、detach 宿主并卸载？[y/N] ")).trim().toLowerCase();
+    if (confirm !== "y" && confirm !== "yes") {
+      return null;
+    }
+    if (keep === "n" || keep === "no") {
+      const options = new Map(parsed.options);
+      options.set("remove-skills", true);
+      return { ...parsed, options };
+    }
+    return parsed;
+  } finally {
+    rl.close();
+  }
+}
+
 async function runBridgeCommand(parsed: ParsedCommand, env: CliEnvironment): Promise<LocalOutcome> {
   const home = resolveCliHome(parsed.home, env);
   if (!home.ok) {
@@ -502,6 +939,9 @@ async function runBridgeCommand(parsed: ParsedCommand, env: CliEnvironment): Pro
     }
     options["credential-stdin"] = secretRef.value;
   }
+  // `setup`/`setup jev` materialize the stdin key in
+  // `prepareSetupArguments` (as a string option) before reaching this bridge,
+  // so stdin is read exactly once there and must not be drained again here.
   const request: LocalCliRequest = {
     schema_version: LOCAL_CLI_REQUEST_SCHEMA,
     command: parsed.spec.id,
@@ -513,6 +953,29 @@ async function runBridgeCommand(parsed: ParsedCommand, env: CliEnvironment): Pro
   return spawnBridge(request, kernelBridgePath(env));
 }
 
+/**
+ * The kernel writes its startup failure as one JSON object on stderr. `serve`
+ * inherits that stream in human mode; with `--json` the CLI must forward the
+ * real envelope instead of inventing one from the numeric exit code.
+ */
+function readServeFailureEnvelope(text: string): ErrorEnvelope | null {
+  const lines = text.split("\n").map((line) => line.trim()).filter((line) => line.length > 0);
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const line = lines[index];
+    if (line === undefined || !line.startsWith("{")) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (isRecord(parsed) && typeof parsed["code"] === "string") {
+      return parsed as unknown as ErrorEnvelope;
+    }
+  }
+  return null;
+}
+
 /** `serve` execs the kernel process entrypoint; there is no CLI stdout body. */
 async function runServeLocal(parsed: ParsedCommand, env: CliEnvironment): Promise<LocalOutcome> {
   const home = resolveCliHome(parsed.home, env);
@@ -522,6 +985,10 @@ async function runServeLocal(parsed: ParsedCommand, env: CliEnvironment): Promis
   const argv = [kernelServePath(), "serve", "--home", home.value];
   if (optionFlag(parsed, "foreground")) {
     argv.push("--foreground");
+  }
+  const idleExitMs = parsed.options.get("idle-exit-ms");
+  if (typeof idleExitMs === "string") {
+    argv.push("--idle-exit-ms", idleExitMs);
   }
   for (const name of ["generation-binding-key", "generation-executable"]) {
     const value = parsed.options.get(name);
@@ -541,14 +1008,21 @@ async function runServeLocal(parsed: ParsedCommand, env: CliEnvironment): Promis
       argv.push("--jev-allowed-host", host);
     }
   }
+  const allowedHost = parsed.options.get("jev-allowed-host");
+  if (typeof allowedHost === "string") {
+    argv.push("--jev-allowed-host", allowedHost);
+  }
   for (const name of ["config-reload-host", "config-reload-executable", "config-reload-workspace"]) {
     const value = parsed.options.get(name);
     if (typeof value === "string") argv.push(`--${name}`, value);
   }
   return new Promise((resolve) => {
     let child;
+    const capture = parsed.json;
     try {
-      child = spawn(process.execPath, argv, { stdio: "inherit" });
+      child = spawn(process.execPath, argv, {
+        stdio: capture ? ["ignore", "inherit", "pipe"] : "inherit"
+      });
     } catch {
       resolve(
         failure(
@@ -558,6 +1032,15 @@ async function runServeLocal(parsed: ParsedCommand, env: CliEnvironment): Promis
         )
       );
       return;
+    }
+    const stderrChunks: Buffer[] = [];
+    let stderrBytes = 0;
+    if (capture) {
+      child.stderr?.on("data", (chunk: Buffer): void => {
+        if (stderrBytes > 65_536) return;
+        stderrBytes += chunk.length;
+        stderrChunks.push(chunk);
+      });
     }
     const onSigint = (): void => {
       child.kill("SIGINT");
@@ -587,10 +1070,17 @@ async function runServeLocal(parsed: ParsedCommand, env: CliEnvironment): Promis
         resolve(failure(cancelledEnvelope(), EXIT_CANCELLED));
         return;
       }
+      const stderrText = Buffer.concat(stderrChunks).toString("utf8");
+      const reported = stderrText.length === 0 ? null : readServeFailureEnvelope(stderrText);
+      if (reported !== null) {
+        resolve(failure(reported, exitCode));
+        return;
+      }
       resolve(
         failure(
           cliInternalError(`cli.kernel_serve_exit:${String(exitCode)}`),
-          exitCode
+          exitCode,
+          stderrText.trim().length === 0 ? undefined : stderrText.trim()
         )
       );
     });
@@ -610,6 +1100,19 @@ async function resolveReadyHome(
     return ready;
   }
   return home;
+}
+
+/** Doctor view of the Unix socket path limit (macOS 104, Linux 108 bytes). */
+export function socketPathCheck(socketPath: string): DoctorCheck {
+  const bytes = Buffer.byteLength(socketPath, "utf8");
+  const fits = socketPathFits(socketPath);
+  return {
+    name: "socket_path_length",
+    status: fits ? "ok" : "fail",
+    detail: fits
+      ? `${String(bytes)} bytes within the platform limit`
+      : `${String(bytes)} bytes exceeds the ${String(socketPathLimit())} byte Unix socket limit; move EVOPLUG_HOME to a shorter directory`
+  };
 }
 
 async function runDoctor(parsed: ParsedCommand, env: CliEnvironment): Promise<LocalOutcome> {
@@ -635,6 +1138,7 @@ async function runDoctor(parsed: ParsedCommand, env: CliEnvironment): Promise<Lo
   checks.push(
     await probeFile(paths.runtime_dir, "runtime", "directory", HOME_DIR_MODE, false)
   );
+  checks.push(socketPathCheck(paths.socket_path));
   checks.push(
     await probeFile(paths.socket_path, "kernel.sock", "socket", HOME_FILE_MODE, true)
   );
@@ -643,6 +1147,8 @@ async function runDoctor(parsed: ParsedCommand, env: CliEnvironment): Promise<Lo
   );
   checks.push(await probeEndpoint(paths.endpoint_path));
   checks.push(await probeKernel(home.value, paths.endpoint_path, paths.token_path));
+  const jevSecret = await probeJevSecretIfConfigured(paths.config_path, home.value, env);
+  if (jevSecret !== null) checks.push(jevSecret);
 
   const failed = checks.some((check) => check.status === "fail");
   const degraded = checks.some((check) => check.status === "warn");
@@ -656,6 +1162,63 @@ async function runDoctor(parsed: ParsedCommand, env: CliEnvironment): Promise<Lo
     value: { ok: true, status: "ok", value: encodeResultValue(report) },
     exit_code: failed ? EXIT_FAILED : degraded ? EXIT_DEGRADED : EXIT_OK
   };
+}
+
+/**
+ * Doctor check for the `secret:jev` credential file. It runs only when the
+ * persisted config names that reference, and it reports mode problems without
+ * ever reading the secret bytes.
+ */
+async function probeJevSecretIfConfigured(
+  configPath: string,
+  home: string,
+  env: CliEnvironment
+): Promise<DoctorCheck | null> {
+  let configured = false;
+  const status = await readJevStatusLocal(home, env);
+  if (isRecord(status) && status["credential_ref"] === "secret:jev") {
+    configured = true;
+  }
+  if (!configured) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(await readFile(configPath, "utf8"));
+    } catch {
+      return null;
+    }
+    const backend = isRecord(parsed) && isRecord(parsed["review_backend"])
+      ? parsed["review_backend"]
+      : null;
+    configured = backend?.["secret_ref"] === "secret:jev";
+  }
+  if (!configured) return null;
+  const secretsDir = await probePath(join(home, "secrets"));
+  if (secretsDir.kind !== "directory" || secretsDir.mode !== HOME_DIR_MODE) {
+    return {
+      name: "jev.key",
+      status: "fail",
+      detail: `secrets/ must be a directory mode 0700, got ${secretsDir.kind} mode ${secretsDir.mode.toString(8)}`
+    };
+  }
+  const secret = await probePath(join(home, "secrets", "jev.key"));
+  if (secret.kind === "missing") {
+    return {
+      name: "jev.key",
+      status: "fail",
+      detail: "missing; rerun evolve setup jev or evolve configure jev"
+    };
+  }
+  if (secret.kind !== "file") {
+    return { name: "jev.key", status: "fail", detail: `expected a regular file, got ${secret.kind}` };
+  }
+  if (secret.mode !== HOME_FILE_MODE) {
+    return {
+      name: "jev.key",
+      status: "fail",
+      detail: `expected mode 0600, got ${secret.mode.toString(8)}`
+    };
+  }
+  return { name: "jev.key", status: "ok", detail: "file mode 0600" };
 }
 
 async function probeFile(
@@ -799,6 +1362,48 @@ export async function runStatusLocalCommand(
   );
 }
 
+/**
+ * Reads the Jev configuration projection for `evolve status`. It is a separate
+ * read-only bridge call because `status.get` has a closed schema and cannot
+ * carry an extra axis.
+ */
+export async function readJevStatusLocal(
+  home: string,
+  env: CliEnvironment
+): Promise<JsonValue | null> {
+  const outcome = await spawnBridge(
+    {
+      schema_version: LOCAL_CLI_REQUEST_SCHEMA,
+      command: "jev.status",
+      positionals: [],
+      options: {},
+      home,
+      json: true
+    },
+    kernelBridgePath(env)
+  );
+  return outcome.value.ok ? outcome.value.value : null;
+}
+
+/** Applied host registrations and the latest observed host version. */
+export async function readHostsStatusLocal(
+  home: string,
+  env: CliEnvironment
+): Promise<JsonValue | null> {
+  const outcome = await spawnBridge(
+    {
+      schema_version: LOCAL_CLI_REQUEST_SCHEMA,
+      command: "hosts.status",
+      positionals: [],
+      options: {},
+      home,
+      json: true
+    },
+    kernelBridgePath(env)
+  );
+  return outcome.value.ok ? outcome.value.value : null;
+}
+
 /** Dispatches one local command. */
 export async function runLocalCommand(
   parsed: ParsedCommand,
@@ -816,15 +1421,32 @@ export async function runLocalCommand(
       return runDoctor(parsed, env);
     case "configure":
       return runConfigure(parsed, env);
+    case "setup":
+    case "setup.jev": {
+      const prepared = await prepareSetupArguments(parsed);
+      if (!prepared.ok) {
+        return failure(prepared.error, EXIT_USAGE);
+      }
+      return runBridgeCommand(prepared.value, env);
+    }
+    case "uninstall": {
+      const confirmed = await promptUninstall(parsed);
+      if (confirmed === null) {
+        return failure(cancelledEnvelope(), EXIT_CANCELLED);
+      }
+      return runBridgeCommand(confirmed, env);
+    }
     case "configure.jev":
     case "configure.generation":
     case "configure.show":
+    case "features.list":
+    case "features.enable":
+    case "features.disable":
       return runBridgeCommand(parsed, env);
     case "serve":
       return runServeLocal(parsed, env);
     case "init":
     case "install":
-    case "uninstall":
     case "attach":
     case "detach":
     case "review":

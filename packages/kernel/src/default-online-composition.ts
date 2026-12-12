@@ -41,6 +41,8 @@ import {
   err,
   makeErrorEnvelope,
   newId,
+  isHash,
+  isId,
   ok,
   parseSourceRef,
   toJsonValue
@@ -88,15 +90,23 @@ import type { ResolvedSource, SourceRefPort } from "@evoplug/core";
 import { isKernelProbeNativeSession } from "./probe-session.js";
 
 import type {
-  IssueReadRepository,
+  Issue as CoreIssue,
+  IssueWriteRepository,
   QuestionPlanRepository
 } from "@evoplug/core/evidence";
+import { MAX_ISSUES_PER_DISCOVERY, acceptanceSlots } from "@evoplug/core/evidence";
 import type { CapabilityPipelinePort, CommittedHostEvent, DecisionRecordPort, HostAdapterFacts, HostTriggerFacts, OnlineIssue, OnlinePipelineOutcome, OnlinePipelineStage, OnlinePlanState, OnlineQuestionPlan, QpPipelineDeps } from "./online-pipeline.js";
 import type { DefaultDeliveryCreateEnqueuePort } from "./default-decision-delivery.js";
 import type { DefaultEvidenceComposition } from "./default-evidence-composition.js";
 import { createBudgetAvailabilityPort } from "./budget-availability-port.js";
 import { createCapabilityPipelinePort } from "./capability-pipeline-port.js";
 import { createDefaultQuestionPlanner } from "./default-question-planner.js";
+import type {
+  ArtifactCapture,
+  PrepareArtifactsCursor
+} from "./artifact-capture.js";
+import type { SelectorVerifyInput } from "./verification-selector-reader.js";
+import type { QuestionPlanner, QuestionTemplateRegistry, RequirementView } from "@evoplug/core/evidence";
 import { loadTriggerPolicyForEvent } from "./trigger-policy-store.js";
 import {
   effectiveReviewWatermark,
@@ -104,8 +114,10 @@ import {
   markReviewPending,
   markSessionFlushed,
   readSessionReviewStateByTask,
-  recordStableBoundary
+  recordStableBoundary,
+  type SessionReviewState
 } from "./session-review-state.js";
+import { runtimePendingProof } from "./outcome-producer.js";
 
 /** Facts the runtime normalizer observed in this process for one event. */
 export interface NormalizedTriggerContext {
@@ -151,7 +163,9 @@ type DefaultQpComposer = (
 interface DefaultQpBundle {
   readonly qp: QpPipelineDeps;
   readonly plans: QuestionPlanRepository;
-  readonly issues: IssueReadRepository;
+  readonly issues: IssueWriteRepository;
+  readonly planner: QuestionPlanner;
+  readonly registry: QuestionTemplateRegistry;
 }
 
 /** Runtime inputs the default QP composition reads from the kernel. */
@@ -162,6 +176,64 @@ interface DefaultQpRuntimeDeps {
   readonly journal: JournalWriter;
   readonly journal_relative_path: string;
   readonly now: () => number;
+  /**
+   * Optional artifact capture owned by the same F1 root. When present the
+   * composer drains the capture cursor before the QP/EVD snapshot is loaded,
+   * so observed facts are part of the frozen evidence view. The handle is
+   * injected; this module never builds capture itself.
+   */
+  readonly prepare_artifacts?: Pick<ArtifactCapture, "prepare">;
+}
+
+/**
+ * Upper bound on capture pages drained by one composition. The capture port
+ * already bounds each call to `MAX_REQUIREMENT_PAGES` requirement pages; this
+ * cap keeps a broken cursor from looping forever. Reaching it is a typed
+ * internal error, never a silent partial snapshot.
+ */
+const MAX_CAPTURE_PAGES = 8;
+
+function captureIncomplete(incident: string): ErrorEnvelope {
+  return makeErrorEnvelope({
+    code: "E_INTERNAL",
+    category: "internal",
+    message_key: "error.internal.unexpected",
+    stage: "capture_prepare",
+    details: { kind: "internal", incident_id: incident }
+  });
+}
+
+function cursorAdvanced(
+  previous: PrepareArtifactsCursor,
+  next: PrepareArtifactsCursor
+): boolean {
+  return (
+    next.requirement_id > previous.requirement_id ||
+    (next.requirement_id === previous.requirement_id && next.revision > previous.revision)
+  );
+}
+
+async function prepareArtifactsForBinding(
+  handle: Pick<ArtifactCapture, "prepare">,
+  binding: VersionBinding,
+  signal: AbortSignal | undefined
+): Promise<Result<null, ErrorEnvelope>> {
+  let cursor: PrepareArtifactsCursor | undefined;
+  for (let page = 0; page < MAX_CAPTURE_PAGES; page += 1) {
+    const prepared = await handle.prepare({
+      binding,
+      ...(signal === undefined ? {} : { signal }),
+      ...(cursor === undefined ? {} : { cursor })
+    });
+    if (!prepared.ok) return prepared;
+    const next = prepared.value.next_cursor;
+    if (next === null) return ok(null);
+    if (cursor !== undefined && !cursorAdvanced(cursor, next)) {
+      return err(captureIncomplete("capture_cursor_not_advancing"));
+    }
+    cursor = next;
+  }
+  return err(captureIncomplete("capture_page_budget_exceeded"));
 }
 
 /**
@@ -173,6 +245,14 @@ interface DefaultQpRuntimeDeps {
  */
 export function createDefaultQpComposer(deps: DefaultQpRuntimeDeps): DefaultQpComposer {
   return async (input) => {
+    if (deps.prepare_artifacts !== undefined) {
+      const prepared = await prepareArtifactsForBinding(
+        deps.prepare_artifacts,
+        input.binding,
+        input.signal
+      );
+      if (!prepared.ok) return prepared;
+    }
     const created = await createDefaultQuestionPlanner(
       {
         connection: deps.connection,
@@ -189,7 +269,9 @@ export function createDefaultQpComposer(deps: DefaultQpRuntimeDeps): DefaultQpCo
     return ok({
       qp: created.value.qp,
       plans: created.value.plans,
-      issues: created.value.issues
+      issues: created.value.issues,
+      planner: created.value.planner,
+      registry: created.value.registry
     });
   };
 }
@@ -230,6 +312,28 @@ export interface DefaultOnlineCompositionDeps {
    * checkpoint before admission decides, including on a skip or defer.
    */
   readonly progress_boundary?: import("./progress-producer.js").ProgressBoundaryPort;
+  /**
+   * Local-only QP entry switch. When true and a stable boundary was recorded by
+   * the W2 producer as a real persisted trigger/checkpoint, a
+   * `no_verified_signal` skip still runs the existing evidence tail from that
+   * trigger without a review job. The admission tables, input epoch and
+   * watermark are unchanged; an absent or non-applicable W2 record keeps the
+   * original `no_op`.
+   */
+  readonly local_reminder?: boolean;
+  /**
+   * Kernel-private selector-only verifier. The trusted QP tail supplies the
+   * per-bundle planner/registry/plan repositories; the caller never does.
+   */
+  readonly verify_plan_question?: (
+    input: SelectorVerifyInput,
+    context: {
+      readonly planner: QuestionPlanner;
+      readonly registry: QuestionTemplateRegistry;
+      readonly plans: QuestionPlanRepository;
+      readonly issues: IssueWriteRepository;
+    }
+  ) => Promise<Result<{ readonly status: "verified" | "skipped" }, ErrorEnvelope>>;
   /**
    * Evaluates a fresh TaskOutcome at the session-end binding when the host
    * resumed with a newer input epoch but produced no new boundary outcome.
@@ -521,6 +625,37 @@ async function readPending(
     return ok({ state: "pending", refs, unstable: [] });
   }
 
+  // DD-TRG-006 (2026-11-29): absence of a PendingRegistry row is not proof
+  // that the runtime turn has finished. Claude Code's `Stop` carries no
+  // retry/async/queue-empty field, and no host field may be read as `none`.
+  // Only an exact `tool.call`/`tool.result` pairing can prove absence; a
+  // pending call without a PendingRegistry row stays `unknown` because there
+  // is no ref-bearing pending entry to report. The read is bound to this
+  // boundary's own session, input epoch and watermark: `tool_call_id` is
+  // unique per native session, an unpaired call belongs to the input
+  // generation that produced it, and later commits cannot rewrite an earlier
+  // boundary.
+  const runtimeProof = runtimePendingProof(
+    deps.connection,
+    binding.branch_id,
+    {
+      session_id: event.receipt.session_id,
+      input_epoch: binding.input_epoch,
+      watermark: binding.watermark
+    }
+  );
+  if (runtimeProof !== "none") {
+    return ok({
+      state: "unknown",
+      refs: [],
+      unstable: [
+        runtimeProof === "pending"
+          ? "runtime_tool_call_outstanding"
+          : "runtime_tool_pairing_unknown"
+      ]
+    });
+  }
+
   const outcome = deps.connection
     .prepare<SqlRow>(
       `SELECT pending_work_json, reason_code FROM task_outcome_current
@@ -529,8 +664,9 @@ async function readPending(
     )
     .get({ task_id: binding.task_id, branch_id: binding.branch_id });
   if (outcome === undefined) {
-    // The pending registry has no active row for this scope. That is the
-    // authoritative absence; task_outcome is not a second pending ledger.
+    // The pending registry has no active row and the runtime stream has no
+    // outstanding call for this scope, so `none` is now backed by two
+    // independent absence proofs. task_outcome is not a second pending ledger.
     return ok({ state: "none", refs: [], unstable: [] });
   }
   const pendingText = stringValue(outcome, "pending_work_json");
@@ -644,10 +780,11 @@ async function readJsonSource(
   }
 }
 
-function verifiedFactRows(
+function factRows(
   connection: SqliteConnection,
   binding: VersionBinding,
-  after_watermark: number
+  after_watermark: number,
+  include_stale: boolean
 ): readonly SqlRow[] {
   return connection
     .prepare<SqlRow>(
@@ -661,7 +798,8 @@ function verifiedFactRows(
           AND sf.input_epoch = :input_epoch AND sf.goal_version = :goal_version
           AND sf.config_version = :config_version AND sf.watermark <= :watermark
           AND sf.watermark > :after_watermark
-          AND sf.stale = 0 AND fv.input_epoch = :input_epoch
+          ${include_stale ? "" : "AND sf.stale = 0"}
+          AND fv.input_epoch = :input_epoch
           AND fv.goal_version = :goal_version AND fv.config_version = :config_version
           AND fv.watermark <= :watermark AND fv.status = 'valid'
         ORDER BY fv.verified_at, fv.event_id`
@@ -675,6 +813,29 @@ function verifiedFactRows(
       watermark: binding.watermark,
       after_watermark
     });
+}
+
+/** Current evidence read: stale facts are excluded. */
+export function verifiedFactRows(
+  connection: SqliteConnection,
+  binding: VersionBinding,
+  after_watermark: number
+): readonly SqlRow[] {
+  return factRows(connection, binding, after_watermark, false);
+}
+
+/**
+ * Historical read for the signal detectors. `reproducible_error` and
+ * `stable_recovery` reason about runs that happened before the last write, so
+ * a fact staled by a later artifact change is still evidence for those
+ * signals. Nothing else may use this read.
+ */
+function historicalFactRows(
+  connection: SqliteConnection,
+  binding: VersionBinding,
+  after_watermark: number
+): readonly SqlRow[] {
+  return factRows(connection, binding, after_watermark, true);
 }
 
 export async function readDetectedSignals(
@@ -738,7 +899,7 @@ export async function readDetectedSignals(
     });
   }
 
-  const rows = verifiedFactRows(deps.connection, binding, after_watermark);
+  const rows = historicalFactRows(deps.connection, binding, after_watermark);
   const evidenceRefs = rows.map((row) => stringValue(row, "source_ref")).filter(
     (value): value is string => value !== null
   );
@@ -759,7 +920,13 @@ export async function readDetectedSignals(
     const verifierId = stringValue(row, "verification_verifier_id");
     const failureCode = stringValue(row, "value");
     const subjectLineage = stringValue(row, "subject");
-    const subjectHash = stringValue(row, "content_hash");
+    // The recovery detector needs a *subject version*, not the fact row's own
+    // content hash: `state_fact.content_hash` includes `observed_at`, so two
+    // passes of the same test would never share it. The bound artifact
+    // version is the stable version axis; older fixtures without one fall
+    // back to the row hash.
+    const subjectHash =
+      stringValue(row, "artifact_version") ?? stringValue(row, "content_hash");
     const evidenceRef = stringValue(row, "source_ref");
     const observedAt = numberValue(row, "verification_verified_at");
     const independent = numberValue(row, "verification_independent");
@@ -789,7 +956,10 @@ export async function readDetectedSignals(
     if (result === "contradicted" || result === "verified" || effect === "violates" || effect === "supports") {
       recovery.push({
         run_id: runId,
-        verifier,
+        // The detector compares the verifier identity across a failure and
+        // its recovery; the evidence ref changes with every run, so use the
+        // same identity the failure observation carries.
+        verifier: verifierId || verifier,
         outcome: failed ? "failed" : "passed",
         subject_hash: subjectHash,
         evidence_ref: evidenceRef,
@@ -1369,9 +1539,9 @@ async function recordProgressBoundary(
     readonly capability_gate: readonly CapabilityGateResult[];
     readonly now: number;
   }
-): Promise<Result<readonly string[], ErrorEnvelope>> {
+): Promise<Result<ProgressBoundaryRecord, ErrorEnvelope>> {
   const port = deps.progress_boundary;
-  if (port === undefined) return ok([]);
+  if (port === undefined) return ok({ diagnostics: [], trigger_event_id: null });
   const trigger = buildTrigger({
     facts: input.facts,
     event: input.event,
@@ -1390,16 +1560,31 @@ async function recordProgressBoundary(
   if (!result.ok) return result;
   const value = result.value;
   if (!value.applicable) {
-    return ok([`progress_boundary_not_applicable:${value.reason}`]);
+    return ok({
+      diagnostics: [`progress_boundary_not_applicable:${value.reason}`],
+      trigger_event_id: null
+    });
   }
   if (value.reused) {
-    return ok([`progress_boundary_reused:${value.checkpoint_id}`]);
+    return ok({
+      diagnostics: [`progress_boundary_reused:${value.checkpoint_id}`],
+      trigger_event_id: value.trigger_event_id
+    });
   }
-  return ok([
-    value.baseline_established
-      ? `progress_baseline_established:${value.checkpoint_id}`
-      : `progress_boundary_recorded:${value.checkpoint_id}`
-  ]);
+  return ok({
+    diagnostics: [
+      value.baseline_established
+        ? `progress_baseline_established:${value.checkpoint_id}`
+        : `progress_boundary_recorded:${value.checkpoint_id}`
+    ],
+    trigger_event_id: value.trigger_event_id
+  });
+}
+
+interface ProgressBoundaryRecord {
+  readonly diagnostics: readonly string[];
+  /** The trigger persisted by W2, or null when no checkpoint owns one. */
+  readonly trigger_event_id: Id<"trg"> | null;
 }
 
 type CapabilityGateReadResult = Result<readonly CapabilityGateResult[], ErrorEnvelope>;
@@ -1425,6 +1610,19 @@ function capabilityGate(
 
 const QP_DETECTOR_FALLBACK = "qp.issue_detector/1";
 const QP_PLANNER_FALLBACK = "qp.planner/1";
+const MAX_PENDING_PAGES = 8;
+
+function onlineIssueFromPersisted(issue: CoreIssue): OnlineIssue {
+  return {
+    issue_id: issue.issue_id,
+    issue_key: issue.issue_key,
+    issue_type: issue.type,
+    issue_version: issue.issue_version,
+    state: issue.state,
+    requirement_ids: issue.requirement_ids,
+    question_text: issue.question_text
+  };
+}
 
 function qpRejected(stage: "issue_discovery" | "issue_plan", incident: string): ErrorEnvelope {
   return makeErrorEnvelope({
@@ -1476,21 +1674,22 @@ export function runDefaultQpStage(
     const code = discovery.errors[0]?.code ?? "E_INTERNAL";
     return err(qpRejected("issue_discovery", `online_pipeline.issue_discovery:${code}`));
   }
-  if (discovery.issues.length === 0) {
-    return ok({
-      issues: [],
-      plans: [],
-      plan_states: new Map<string, OnlinePlanState>(),
-      stages: ["issue_discovery"],
-      diagnostics: ["qp.no_op:no_issue"]
-    });
+  if (discovery.issues.length === 0 && discovery.errors.length > 0) {
+    // Discovery reports a candidate only after its propose transition
+    // commits. Zero issues plus failure codes means the commit path refused
+    // the candidate (for example a concurrent writer won the shared journal
+    // sequence race); flattening that into `no_issue` would hide a failed
+    // write from the evidence tail.
+    const code = discovery.errors[0]?.code ?? "E_INTERNAL";
+    return err(qpRejected("issue_discovery", `online_pipeline.issue_discovery:${code}`));
   }
 
   const issues: OnlineIssue[] = [];
   const plans: OnlineQuestionPlan[] = [];
   const planStates = new Map<string, OnlinePlanState>();
+  const seenIssues = new Set<string>();
   let lastReason = "no_issue";
-  for (const issue of discovery.issues) {
+  const planOne = (issue: OnlineIssue): Result<null, ErrorEnvelope> => {
     const planned = qp.planner.plan({
       binding: event.binding,
       issue,
@@ -1498,14 +1697,14 @@ export function runDefaultQpStage(
       policy_version: qp.planner_version ?? QP_PLANNER_FALLBACK
     });
     if (planned.status === "planned") {
-      issues.push(issue);
+      issues.push(planned.issue ?? issue);
       plans.push(planned.plan);
       // Only the planner's own persisted lifecycle may enter the map. A
       // missing value is resolved through `plan_lifecycle` downstream.
       if (planned.plan_state !== undefined) {
         planStates.set(planned.plan.plan_id, planned.plan_state);
       }
-      continue;
+      return ok(null);
     }
     lastReason = planned.reason;
     if (planned.status === "rejected") {
@@ -1515,6 +1714,59 @@ export function runDefaultQpStage(
           `online_pipeline.issue_plan:${planned.reason}:${planned.issue_id}`
         )
       );
+    }
+    return ok(null);
+  };
+
+  for (const issue of discovery.issues) {
+    seenIssues.add(issue.issue_id);
+    const planned = planOne(issue);
+    if (!planned.ok) return planned;
+  }
+
+  // A boundary can carry no new discovery but still own a persisted eligible
+  // issue/plan. Read the bounded durable page set and plan each work item at
+  // the same current binding; discovery already ran, so a new missing issue is
+  // never omitted. A read failure or a non-advancing cursor fails closed.
+  if (qp.pending_work !== undefined) {
+    let cursor: { readonly issue_id: string } | undefined;
+    let pendingMore = false;
+    for (let page = 0; page < MAX_PENDING_PAGES; page += 1) {
+      const pending = qp.pending_work.pendingWork({
+        binding: event.binding,
+        ...(cursor === undefined ? {} : { after: cursor }),
+        limit: MAX_ISSUES_PER_DISCOVERY
+      });
+      if (!pending.ok) {
+        return err(
+          qpRejected(
+            "issue_discovery",
+            `online_pipeline.pending_work:${pending.error.code}`
+          )
+        );
+      }
+      for (const item of pending.value.items) {
+        if (seenIssues.has(item.issue.issue_id)) continue;
+        seenIssues.add(item.issue.issue_id);
+        const planned = planOne(onlineIssueFromPersisted(item.issue));
+        if (!planned.ok) return planned;
+      }
+      const next = pending.value.next;
+      if (next === null) {
+        pendingMore = false;
+        break;
+      }
+      if (pending.value.items.length === 0) {
+        return err(qpRejected("issue_discovery", "online_pipeline.pending_work:empty_page"));
+      }
+      if (cursor !== undefined && next.issue_id <= cursor.issue_id) {
+        return err(qpRejected("issue_discovery", "online_pipeline.pending_work:cursor"));
+      }
+      pendingMore = true;
+      cursor = next;
+    }
+    if (pendingMore) {
+      return err(qpRejected("issue_discovery", "online_pipeline.pending_work:page_budget"));
     }
   }
 
@@ -1580,6 +1832,438 @@ export function finalizeDefaultAdmittedOutcome(
     plans: input.qp.plans,
     diagnostics: [...input.qp.diagnostics, "downstream_unavailable"]
   };
+}
+
+function draftOrigin(
+  kind: HostTriggerFacts["origin"]["kind"]
+): CommittedHostEvent["draft"]["origin"] {
+  switch (kind) {
+    case "human":
+      return "human";
+    case "host_auto":
+      return "host";
+    case "evaluator":
+      return "evaluator";
+    case "evaluator_descendant":
+      return "system";
+    default:
+      return "unknown";
+  }
+}
+
+/**
+ * Rebuilds the read-only committed-event view for the stored stable boundary.
+ *
+ * Appendix Q.2 freezes the boundary facts, trigger and binding; the host
+ * identity needed by the post-QP tail is carried by the frozen trigger's host
+ * binding. The session-end flush uses this view instead of the session-end hook
+ * itself, so QP/EVD/decision/delivery run at the last completed turn rather
+ * than at an unfinished turn. No delivery or judgment is created here.
+ */
+function sessionEndBoundaryEvent(input: {
+  readonly state: SessionReviewState;
+  readonly facts: HostTriggerFacts;
+  readonly trigger: TriggerEvent;
+  readonly binding: VersionBinding;
+}): CommittedHostEvent | null {
+  const eventId = input.facts.boundary.stable_event_ids[0];
+  if (eventId === undefined) return null;
+  const host = input.trigger.host_binding;
+  const nativeSessionId =
+    input.state.native_session_id ?? host.native_session_id ?? "";
+  const receipt: CommittedHostEvent["receipt"] = {
+    event_id: eventId,
+    event_key: input.trigger.dedupe.source_event_key,
+    commit_seq: host.receipt_seq,
+    watermark: input.state.stable_watermark,
+    duplicate: false,
+    task_id: input.state.task_id,
+    branch_id: input.state.branch_id,
+    session_id: input.state.session_id,
+    ...(input.trigger.local_input_id === undefined
+      ? {}
+      : { input_id: input.trigger.local_input_id }),
+    input_epoch: input.state.input_epoch,
+    goal_version: input.state.goal_version,
+    config_version: input.state.config_version
+  };
+  const draft: CommittedHostEvent["draft"] = {
+    schema_version: "rsi.event_draft/1",
+    host_id: host.host_id,
+    config_space: input.state.config_space,
+    mode: host.mode,
+    native_session_id: nativeSessionId,
+    ...(host.native_message_id === undefined
+      ? {}
+      : { native_message_id: host.native_message_id }),
+    ...(host.native_event_id === undefined ? {} : { native_event_id: host.native_event_id }),
+    host_event: host.host_event,
+    native_kind: "event",
+    ...(host.source_seq === undefined ? {} : { source_seq: host.source_seq }),
+    occurred_at: host.occurred_at ?? input.state.last_stable_at,
+    event_identity_key: input.facts.adapter.event_identity_key,
+    origin: draftOrigin(input.facts.origin.kind),
+    origin_basis: "host_typed_field",
+    trigger_lineage: { axis: "unknown", root_event_id: null, depth: 0 },
+    attribution: { sender: "system", typed_user_message: false, typed_field_names: [] },
+    payload: { kind: "host.boundary", boundary: "stop", pending_work_claimed: false }
+  };
+  return { receipt, draft, binding: input.binding };
+}
+
+/**
+ * Runs QP and the composed evidence/decision/delivery tail for an outcome that
+ * admission already produced. Shared by the normal boundary path and the
+ * session-end flush so both settle the same evidence stages.
+ */
+async function runDefaultEvidenceTail(
+  deps: DefaultOnlineCompositionDeps,
+  event: CommittedHostEvent,
+  admittedOutcome: OnlinePipelineOutcome,
+  completedPlanHashes: Set<string>,
+  options?: { readonly signal?: AbortSignal }
+): Promise<Result<OnlinePipelineOutcome, ErrorEnvelope>> {
+  if (deps.qp === undefined) {
+    return ok(finalizeDefaultAdmittedOutcome({ admitted: admittedOutcome }));
+  }
+
+  const composeInput: DefaultQpComposeInput = {
+    binding: event.binding,
+    review_job_id: admittedOutcome.review_job_id,
+    ...(options?.signal === undefined ? {} : { signal: options.signal })
+  };
+  const bundle = await deps.qp(composeInput);
+  if (!bundle.ok) {
+    // The real factory returns the evidence-index load envelope unchanged,
+    // so a missing HOST checkpoint stays `E_INDEX_PROGRESS_UNSUPPORTED`.
+    return bundle;
+  }
+  const qpStage = runDefaultQpStage(bundle.value.qp, event);
+  if (!qpStage.ok) return qpStage;
+
+  const freshPlans = qpStage.value.plans.filter(
+    (plan) => !completedPlanHashes.has(plan.plan_hash)
+  );
+  const effectiveQp =
+    freshPlans.length === qpStage.value.plans.length
+      ? qpStage.value
+      : {
+          ...qpStage.value,
+          plans: freshPlans,
+          issues: qpStage.value.issues.filter((issue) =>
+            freshPlans.some((plan) => plan.issue_id === issue.issue_id)
+          ),
+          diagnostics: [
+            ...qpStage.value.diagnostics,
+            `qp.reused_plans:${String(qpStage.value.plans.length - freshPlans.length)}`
+          ]
+        };
+
+  const verified = await runTrustedVerifications(
+    deps,
+    bundle.value,
+    effectiveQp,
+    event,
+    options?.signal
+  );
+  if (!verified.ok) return verified;
+
+  // A QP no-issue result has no downstream work. A produced plan continues
+  // through the real local EVD composition when the bootstrap installed it;
+  // otherwise the explicit `downstream_unavailable` result stands.
+  if (
+    effectiveQp.plans.length === 0 ||
+    deps.downstream === undefined ||
+    deps.decision === undefined ||
+    deps.delivery === undefined
+  ) {
+    return ok(finalizeDefaultAdmittedOutcome({ admitted: admittedOutcome, qp: effectiveQp }));
+  }
+
+  // The verifier committed new `verified` truth after the first composer
+  // froze its evidence index. Reload the same binding through the existing QP
+  // composer so the downstream dispatch sees the new hard fact, while keeping
+  // the original persisted plan/issue repositories and their question refs.
+  // The old bundle is never mutated.
+  let downstreamQp = bundle.value.qp;
+  if (verified.value.did_verify) {
+    const refreshed = await deps.qp(composeInput);
+    if (!refreshed.ok) return refreshed;
+    const refreshedSnapshot = refreshed.value.qp.planner.deps.evidence;
+    if (
+      !sameVersionBinding(refreshedSnapshot.binding, event.binding) ||
+      refreshedSnapshot.watermark !== event.binding.watermark
+    ) {
+      return err(
+        verificationRefreshBindingFailure(event.binding, refreshedSnapshot.binding)
+      );
+    }
+    downstreamQp = refreshed.value.qp;
+  }
+
+  const downstream = await deps.downstream.runDownstream({
+    event,
+    admitted: admittedOutcome,
+    qp: effectiveQp,
+    qp_deps: downstreamQp,
+    plans_repository: bundle.value.plans,
+    issues_repository: bundle.value.issues,
+    decision: deps.decision,
+    delivery: deps.delivery,
+    ...(deps.clock === undefined ? {} : { clock: deps.clock }),
+    ...(options?.signal === undefined ? {} : { signal: options.signal })
+  });
+  if (downstream.ok) {
+    for (const plan of effectiveQp.plans) completedPlanHashes.add(plan.plan_hash);
+  }
+  return downstream;
+}
+
+function isRecordObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * The runner only needs to know whether the question is in the artifact-check
+ * lane before it calls the private verifier. The selector re-reads the typed
+ * criterion from FND and remains the authority; this is a cheap prefilter over
+ * the same frozen evidence snapshot the plan was built from. It resolves the
+ * question's canonical slot exactly as the plan builder did, so a sibling
+ * acceptance item of another kind cannot select the artifact verifier.
+ *
+ * A slot of another kind is `ok(false)`. An unreadable or malformed evidence
+ * snapshot is a dispatch failure, never an ineligible slot.
+ */
+function hasEligibleArtifactAcceptance(
+  planner: QuestionPlanner,
+  plan: { readonly binding: VersionBinding },
+  question: { readonly requirement_ids: readonly string[]; readonly slot: string }
+): Result<boolean, ErrorEnvelope> {
+  if (question.requirement_ids.length === 0) return ok(false);
+  let requirements: readonly RequirementView[];
+  let slots: ReturnType<typeof acceptanceSlots>;
+  try {
+    requirements = planner.deps.evidence.listRequirements({
+      binding: plan.binding,
+      watermark: plan.binding.watermark
+    });
+    if (!Array.isArray(requirements)) {
+      return err(
+        verificationDispatchInternalFailure("online_verification_requirements_shape_invalid")
+      );
+    }
+    slots = acceptanceSlots({
+      requirement_ids: question.requirement_ids,
+      requirements
+    });
+  } catch {
+    return err(
+      verificationDispatchInternalFailure("online_verification_requirements_read_failed")
+    );
+  }
+  const matches = slots.filter((entry) => entry.slot === question.slot);
+  if (matches.length !== 1) return ok(false);
+  const slot = matches[0];
+  if (slot === undefined) return ok(false);
+  const requirement = requirements.find(
+    (entry) => entry.requirement_id === slot.requirement_id
+  );
+  if (requirement === undefined) return ok(false);
+  const acceptance: unknown = requirement.acceptance;
+  const criterion = Array.isArray(acceptance)
+    ? acceptance[slot.acceptance_index]
+    : slot.acceptance_index === 0
+      ? acceptance
+      : undefined;
+  return ok(
+    isRecordObject(criterion) &&
+      criterion["kind"] === "artifact_check" &&
+      typeof criterion["path"] === "string" &&
+      criterion["path"].length > 0 &&
+      typeof criterion["expected_hash"] === "string"
+  );
+}
+
+/**
+ * A malformed stored plan or committed event is refused at the dispatch
+ * boundary. The selector verifier accepts only branded `Hash`/`Id` authority;
+ * the runner validates the stored values instead of casting them.
+ */
+function verificationDispatchFailure(input: {
+  readonly code?: "E_SCHEMA" | "E_VERSION_BINDING";
+  readonly path: string;
+  readonly rule: string;
+  readonly expected?: string;
+}): ErrorEnvelope {
+  const version = input.code === "E_VERSION_BINDING";
+  return makeErrorEnvelope({
+    code: version ? "E_VERSION_BINDING" : "E_SCHEMA",
+    category: version ? "version" : "schema",
+    message_key: version ? "error.version.binding" : "error.schema.invalid",
+    stage: "verification_dispatch",
+    retryable: false,
+    side_effect: "none",
+    details: version
+      ? {
+          kind: "version",
+          expected: input.expected ?? "current_value",
+          actual: input.rule
+        }
+      : { kind: "field", path: input.path, rule: input.rule }
+  });
+}
+
+/** An evidence read that cannot be classified as an ineligible criterion. */
+function verificationDispatchInternalFailure(incident: string): ErrorEnvelope {
+  return makeErrorEnvelope({
+    code: "E_INTERNAL",
+    category: "internal",
+    message_key: "error.internal.unexpected",
+    stage: "verification_dispatch",
+    retryable: false,
+    side_effect: "none",
+    details: { kind: "internal", incident_id: incident }
+  });
+}
+
+function sameVersionBinding(left: VersionBinding, right: VersionBinding): boolean {
+  return (
+    left.task_id === right.task_id &&
+    left.branch_id === right.branch_id &&
+    left.input_epoch === right.input_epoch &&
+    left.goal_version === right.goal_version &&
+    left.config_version === right.config_version &&
+    left.watermark === right.watermark
+  );
+}
+
+function bindingLabel(binding: VersionBinding): string {
+  return [
+    binding.task_id,
+    binding.branch_id,
+    String(binding.input_epoch),
+    binding.goal_version,
+    binding.config_version,
+    String(binding.watermark)
+  ].join("|");
+}
+
+function verificationRefreshBindingFailure(
+  expected: VersionBinding,
+  actual: VersionBinding
+): ErrorEnvelope {
+  return makeErrorEnvelope({
+    code: "E_VERSION_BINDING",
+    category: "version",
+    message_key: "error.version.binding",
+    stage: "verification_refresh",
+    retryable: false,
+    side_effect: "none",
+    details: {
+      kind: "version",
+      expected: bindingLabel(expected),
+      actual: bindingLabel(actual)
+    }
+  });
+}
+
+async function runTrustedVerifications(
+  deps: DefaultOnlineCompositionDeps,
+  bundle: DefaultQpBundle,
+  qp: DefaultQpStageResult,
+  event: CommittedHostEvent,
+  signal: AbortSignal | undefined
+): Promise<Result<{ readonly did_verify: boolean }, ErrorEnvelope>> {
+  const verify = deps.verify_plan_question;
+  if (verify === undefined) return ok({ did_verify: false });
+  let didVerify = false;
+  const triggerEventId = event.receipt.event_id;
+  if (!isId(triggerEventId, "ev")) {
+    return err(
+      verificationDispatchFailure({ path: "trigger_event_id", rule: "ev_id_required" })
+    );
+  }
+  for (const onlinePlan of qp.plans) {
+    const full = bundle.plans.getPlan(onlinePlan.plan_id);
+    if (full === null) {
+      return err(
+        verificationDispatchFailure({
+          code: "E_VERSION_BINDING",
+          path: "plan_id",
+          rule: "current_plan_required",
+          expected: "current_plan"
+        })
+      );
+    }
+    const planHash = full.plan_hash;
+    if (!isHash(planHash)) {
+      return err(
+        verificationDispatchFailure({ path: "plan_hash", rule: "canonical_sha256_required" })
+      );
+    }
+    for (const question of full.questions) {
+      const eligible = hasEligibleArtifactAcceptance(bundle.planner, full, question);
+      if (!eligible.ok) return eligible;
+      if (!eligible.value) continue;
+      const facts = full.sources.filter(
+        (source) =>
+          source.kind === "code" &&
+          source.source_id.startsWith("fact:") &&
+          question.required_source_ids.includes(source.source_id)
+      );
+      for (const source of facts) {
+        const factId = source.source_id.slice("fact:".length);
+        if (!isId(factId, "fact")) {
+          return err(
+            verificationDispatchFailure({ path: "fact_id", rule: "fact_id_required" })
+          );
+        }
+        const fact = deps.connection
+          .prepare<{ row_version: number }>(
+            "SELECT row_version FROM state_fact WHERE fact_id = :fact_id AND kind = 'code'"
+          )
+          .get({ fact_id: factId });
+        if (fact === undefined || !Number.isSafeInteger(fact.row_version)) {
+          return err(
+            verificationDispatchFailure({
+              code: "E_VERSION_BINDING",
+              path: "fact_id",
+              rule: "current_code_fact_required",
+              expected: "current_code_fact"
+            })
+          );
+        }
+        if (fact.row_version < 1) {
+          return err(
+            verificationDispatchFailure({
+              path: "expected_row_version",
+              rule: "positive_integer"
+            })
+          );
+        }
+        const result = await verify(
+          {
+            plan_id: full.plan_id,
+            expected_plan_hash: planHash,
+            question_key: question.question_key,
+            fact_id: factId,
+            expected_row_version: fact.row_version,
+            trigger_event_id: triggerEventId,
+            ...(signal === undefined ? {} : { signal })
+          },
+          {
+            planner: bundle.planner,
+            registry: bundle.registry,
+            plans: bundle.plans,
+            issues: bundle.issues
+          }
+        );
+        if (!result.ok) return result;
+        if (result.value.status === "verified") didVerify = true;
+      }
+    }
+  }
+  return ok({ did_verify: didVerify });
 }
 
 export function createDefaultOnlineRunner(
@@ -1702,12 +2386,25 @@ export function createDefaultOnlineRunner(
     const jobId = admitted.value.review?.review_job_id ?? null;
     markReviewPending(deps.connection, task_id, jobId, state.stable_watermark);
     markSessionFlushed(deps.connection, state.session_id, reason, jobId, now());
-    return ok(outcome({
+    const admittedOutcome = outcome({
       status: "completed",
       decision: { decision: "enqueue", reason: "auto_enqueued", staged: false },
       trigger_event_id: admitted.value.trigger_event_id,
       review_job_id: jobId
-    }));
+    });
+    // The review snapshot is settled above. QP and the evidence tail still run
+    // at the same stored boundary so issue judgment/projection and delivery
+    // audit are produced for the last completed turn, not left to an
+    // unfinished session-end hook. Admission stays `session_end_only`; this
+    // tail never enqueues a second review.
+    const boundaryEvent = sessionEndBoundaryEvent({ state, facts, trigger, binding });
+    if (boundaryEvent === null) {
+      return ok({
+        ...admittedOutcome,
+        diagnostics: [...admittedOutcome.diagnostics, "session_end_flush:boundary_event_unavailable"]
+      });
+    }
+    return runDefaultEvidenceTail(deps, boundaryEvent, admittedOutcome, completedPlanHashes);
   };
 
 
@@ -1785,11 +2482,16 @@ export function createDefaultOnlineRunner(
       // adapter's provisional `task_boundary_candidate` is promoted once the
       // boundary is proved stable; otherwise every first review would fail as
       // `review_trigger_kind`.
+      //
+      // Only `session_shutdown` is a session end. oh-my-pi emits
+      // `session_stop` after every turn; promoting that to `session_end`
+      // marked the session flushed mid-conversation, so the real shutdown
+      // review was skipped as `session_end_flush:no_new_signal`.
       if (facts.boundary.stable && facts.trigger_kind === "task_boundary_candidate") {
         facts = {
           ...facts,
           trigger_kind:
-            event.draft.host_event === "session_shutdown" || event.draft.host_event === "session_stop"
+            event.draft.host_event === "session_shutdown"
               ? "session_end"
               : "task_stable"
         };
@@ -1893,6 +2595,7 @@ export function createDefaultOnlineRunner(
       // when the caller installs the boundary producer and never loosens the
       // admission table.
       let boundaryDiagnostics: readonly string[] = [];
+      let boundaryTriggerId: Id<"trg"> | null = null;
       if (
         effectiveDecision.decision !== "enqueue" &&
         deps.progress_boundary !== undefined &&
@@ -1907,7 +2610,8 @@ export function createDefaultOnlineRunner(
           now: now()
         });
         if (!boundary.ok) return boundary;
-        boundaryDiagnostics = boundary.value;
+        boundaryDiagnostics = boundary.value.diagnostics;
+        boundaryTriggerId = boundary.value.trigger_event_id;
       }
       if (effectiveDecision !== decision) {
         boundaryDiagnostics = [...boundaryDiagnostics, "review_deferred_to_session_end"];
@@ -1936,6 +2640,42 @@ export function createDefaultOnlineRunner(
         const evidenceOnly =
           decisionView.decision === "skip" &&
           (decisionView.reason === "job_live" || decisionView.reason === "replay_duplicate");
+        // Local QP entry: a real stable boundary whose W2 producer persisted a
+        // trigger/checkpoint may run the existing evidence tail even though
+        // admission itself skipped. The tail is entered from that persisted
+        // trigger id, never from a freshly minted one, and carries no review
+        // job. Admission, epoch, watermark and the decision stay unchanged.
+        if (
+          !evidenceOnly &&
+          deps.local_reminder === true &&
+          decisionView.decision === "skip" &&
+          decisionView.reason === "no_verified_signal" &&
+          facts.boundary.stable &&
+          boundaryTriggerId !== null &&
+          deps.qp !== undefined
+        ) {
+          const localAdmitted: OnlinePipelineOutcome = {
+            ...outcome({
+              status: "completed",
+              decision: decisionView,
+              trigger_event_id: boundaryTriggerId,
+              review_job_id: null
+            }),
+            diagnostics: [...boundaryDiagnostics]
+          };
+          const tail = await runDefaultEvidenceTail(
+            deps,
+            event,
+            localAdmitted,
+            completedPlanHashes,
+            options
+          );
+          if (!tail.ok) return tail;
+          return ok({
+            ...tail.value,
+            diagnostics: [...tail.value.diagnostics, ...boundaryDiagnostics]
+          });
+        }
         if (!evidenceOnly) {
           const skipped = outcome({
             status: "no_op",
@@ -2035,66 +2775,7 @@ export function createDefaultOnlineRunner(
         return ok(finalizeDefaultAdmittedOutcome({ admitted: admittedOutcome }));
       }
 
-      const composeInput: DefaultQpComposeInput = {
-        binding: event.binding,
-        review_job_id: admittedOutcome.review_job_id,
-        ...(options?.signal === undefined ? {} : { signal: options.signal })
-      };
-      const bundle = await deps.qp(composeInput);
-      if (!bundle.ok) {
-        // The real factory returns the evidence-index load envelope unchanged,
-        // so a missing HOST checkpoint stays `E_INDEX_PROGRESS_UNSUPPORTED`.
-        return bundle;
-      }
-      const qpStage = runDefaultQpStage(bundle.value.qp, event);
-      if (!qpStage.ok) return qpStage;
-
-      const freshPlans = qpStage.value.plans.filter(
-        (plan) => !completedPlanHashes.has(plan.plan_hash)
-      );
-      const effectiveQp =
-        freshPlans.length === qpStage.value.plans.length
-          ? qpStage.value
-          : {
-              ...qpStage.value,
-              plans: freshPlans,
-              issues: qpStage.value.issues.filter((issue) =>
-                freshPlans.some((plan) => plan.issue_id === issue.issue_id)
-              ),
-              diagnostics: [
-                ...qpStage.value.diagnostics,
-                `qp.reused_plans:${String(qpStage.value.plans.length - freshPlans.length)}`
-              ]
-            };
-
-      // A QP no-issue result has no downstream work. A produced plan continues
-      // through the real local EVD composition when the bootstrap installed
-      // it; otherwise the explicit `downstream_unavailable` result stands.
-      if (
-        effectiveQp.plans.length === 0 ||
-        deps.downstream === undefined ||
-        deps.decision === undefined ||
-        deps.delivery === undefined
-      ) {
-        return ok(finalizeDefaultAdmittedOutcome({ admitted: admittedOutcome, qp: effectiveQp }));
-      }
-
-      const downstream = await deps.downstream.runDownstream({
-        event,
-        admitted: admittedOutcome,
-        qp: effectiveQp,
-        qp_deps: bundle.value.qp,
-        plans_repository: bundle.value.plans,
-        issues_repository: bundle.value.issues,
-        decision: deps.decision,
-        delivery: deps.delivery,
-        ...(deps.clock === undefined ? {} : { clock: deps.clock }),
-        ...(options?.signal === undefined ? {} : { signal: options.signal })
-      });
-      if (downstream.ok) {
-        for (const plan of effectiveQp.plans) completedPlanHashes.add(plan.plan_hash);
-      }
-      return downstream;
+      return runDefaultEvidenceTail(deps, event, admittedOutcome, completedPlanHashes, options);
     },
     flushSessionEnd(task_id, reason) {
       return flushSessionEndInternal(task_id, reason);

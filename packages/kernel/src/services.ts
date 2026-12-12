@@ -18,14 +18,16 @@
  * listed in `UNAVAILABLE_DOMAIN_METHODS`. They never fabricate success.
  */
 
-import { realpathSync, } from "node:fs";
-import { join } from "node:path";
+import { existsSync, realpathSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { type ErrorEnvelope, type EventDraft, type FailureStatus, type Hash, type HostId, type Id, type IngestReceipt, type JsonValue, type Result, type SourceRef, type SourceRefPort, type StateRowPort, type StateRowReadKey, type StateRowSchema, type StateRowSnapshot, type StateRowWrite, type Tx, type VersionBinding } from "@evoplug/core";
 import {
   canonicalHash,
   canonicalJsonText,
+  compareUtf8,
   isHostId,
   isId,
+  makeErrorEnvelope,
   newId,
   parseSourceRef
 } from "@evoplug/core";
@@ -34,12 +36,25 @@ import {
   BlobStore,
   JournalWriter,
   createFndStateRowPort,
+  createFndFactVerificationCommitPort,
   createJournalCommitter,
+  JOURNAL_MAX_PAYLOAD_BYTES,
+  isErrorEnvelope,
   listJournalStates,
+  lookupJournalFrame,
+  mapSqliteFailure,
+  readFrameLocator,
+  readJournalState,
   readActiveBudgetPolicy,
+  readActiveConfigProfile,
   readActiveEgressPolicy,
+  resolveFrameLocatorPath,
+  storageError,
+  validateFrameLocatorRecord,
+  type FrameLocatorRow,
   type JournalAppendResult,
   type JournalCommitter,
+  type JournalFrameRecord,
   type SqlRow,
   type SqliteConnection,
   type Tx as StorageTx
@@ -50,6 +65,9 @@ import { fieldError, internalError } from "./errors.js";
 import { homeLayout, type HomeLayout } from "./home.js";
 import { createEventIngestHandler } from "./event-ingest.js";
 import { createOutcomeIntake, type OutcomeIntake } from "./outcome-producer.js";
+import { createFactProducer, type FactProducer } from "./fact-producer.js";
+import { createFactVerificationCommitPort } from "./fact-verification-commit.js";
+import { readCurrentBindingSync } from "./current-scope.js";
 import {
   createFeedbackIntentClassifier,
   createFeedbackIntake,
@@ -64,6 +82,32 @@ import {
   type FeedbackRecoveryWorkerLimits,
   type FeedbackRecoveryWorkerPort
 } from "./feedback-recovery-worker.js";
+import {
+  createRequirementSourceCommand,
+  type RequirementSourceCommand
+} from "./requirement-source.js";
+import type { SourceUploadPreparation } from "./source-upload-preparation.js";
+import {
+  createArtifactCapture,
+  type ArtifactCapture
+} from "./artifact-capture.js";
+import { createVerificationSelectorReader, type SelectorVerifyInput } from "./verification-selector-reader.js";
+import { createFixedArtifactChecker } from "./verification-artifact-checker.js";
+import { createVerificationCoordinator } from "./verification-coordinator.js";
+import { createBlobWritePort, type BlobWritePort } from "./blob-write.js";
+import { createCaptureCurrentScopeReadPort } from "./capture-current-scope.js";
+import {
+  createCaptureApprovedRootsReader,
+  createCaptureRootReadPort
+} from "./capture-root-read.js";
+import {
+  createHostSourceContextPreparer,
+  hostSourceContextProjectReadError
+} from "./host-source-context-prepare.js";
+import {
+  createWorkspaceReadPort,
+  createWorkspaceRootsFromRegistry
+} from "./workspace-read-port.js";
 
 /**
  * W6 public surface. `index.ts` re-exports this module wholesale, so the
@@ -91,7 +135,8 @@ export {
   type FeedbackRecoverySummary,
   type FeedbackRecoveryStopReason,
   type FeedbackSkipReason,
-  type FeedbackSkippedOutcome
+  type FeedbackSkippedOutcome,
+  type SourceRecordHandle
 } from "./feedback-producer.js";
 export {
   createFeedbackRecoveryWorker,
@@ -101,6 +146,13 @@ export {
   type FeedbackRecoveryWorkerPort,
   type FeedbackRecoveryWorkerStatus
 } from "./feedback-recovery-worker.js";
+export {
+  createSourceUploadPreparation,
+  type SourceUploadPreparation,
+  type SourceUploadPreparationDeps,
+  type SourceUploadPreparationInput,
+  type SourceUploadPreparationOutcome
+} from "./source-upload-preparation.js";
 import { hostInstallationAllows } from "./host-installations.js";
 import {
   createHostRuntimeServices,
@@ -111,6 +163,11 @@ import {
   type HostRuntimeUploadCommit,
   type HostRuntimeUploadDiagnostic
 } from "./host-runtime.js";
+import {
+  selectHostSourceContext,
+  type HostSourceContextSelection,
+  type PreparedHostSourceContextInput
+} from "./host-source-context.js";
 import { createSessionScopeReadPort } from "./session-scope.js";
 import {
   createIdentityForkHandler,
@@ -122,6 +179,13 @@ import {
 } from "./install-service.js";
 import { createReplayExecuteHandler } from "./replay-executor.js";
 import { createSourceRefPort } from "./source-ref-port.js";
+import type {
+  IssueWriteRepository,
+  QuestionPlanRepository,
+  QuestionPlanner
+} from "@evoplug/core/evidence";
+import type { OnlineQuestionTemplateRegistry } from "./online-pipeline.js";
+import type { VerifierRegistryView } from "@evoplug/ledger";
 import { createInstallReadinessPort } from "./install-readiness.js";
 import {
   createRootRegistry,
@@ -143,8 +207,10 @@ import type { CommittedHostEvent, DecisionRecordPort } from "./online-pipeline.j
 import type { KernelDomainMethod, KernelServicePorts } from "./ports.js";
 
 import {
+  FactService,
   IdentityService,
   LedgerReadService,
+  RequirementService,
   validateVersionBinding,
   type ForkIdempotencyRecord,
   type LedgerBranchView,
@@ -292,7 +358,11 @@ interface FeedbackIntakeOptions {
   }) => void;
 }
 
-type PostCommitHookName = "feedback_intake" | "outcome_intake" | "delivery_expiry";
+type PostCommitHookName =
+  | "feedback_intake"
+  | "outcome_intake"
+  | "fact_producer"
+  | "delivery_expiry";
 
 interface PostCommitFailure {
   readonly hook: PostCommitHookName;
@@ -385,6 +455,18 @@ export interface KernelServiceOptions {
   /** W6 feedback intake; absent or `enabled=false` keeps the path inert. */
   readonly feedback_intake?: FeedbackIntakeOptions;
   /**
+   * Post-ingest StateFact producer (DD-FND-074). It is an internal ledger
+   * capability and reuses the `feedback_ledger` product switch; absent keeps
+   * the path inert.
+   */
+  readonly fact_producer?: boolean;
+  /**
+   * Lazy source preparation for the default feedback/source feature. The
+   * provider is only wired by the default composition; custom services and a
+   * disabled feature leave the host runtime unprepared and unchanged.
+   */
+  readonly source_upload_preparation?: () => SourceUploadPreparation | null;
+  /**
    * W5 input-epoch expiry hook. Runs after the ACK, in parallel with the W6
    * intake; a rejected promise is recorded by the runtime post-commit port and
    * never changes the ACK.
@@ -392,6 +474,13 @@ export interface KernelServiceOptions {
   readonly delivery_expiry_post_commit?: (event: CommittedHostEvent) => void | Promise<void>;
   /** Supplied by HOST; absent means every human-gated method stays inert. */
   readonly proof?: OriginProofPort;
+  /**
+   * Opt-in to model-context reminder delivery. Only an explicit `true` opts in;
+   * omitted or `false` (the product default) records the delivery row but
+   * stages no `delivery.dispatch` outbox row, so no
+   * `host_runtime_call(kind:"deliver")` reaches the host.
+   */
+  readonly prompt_reminder?: boolean;
   /** Supplied by HOST for managed writes; absent fails closed before effects. */
   readonly write_root_resolver?: WriteApplyRootResolverPort;
   /** HOST install readiness/evidence ports; absent fails closed before writes. */
@@ -633,6 +722,32 @@ function openJournalResources(options: KernelServiceOptions): JournalResources |
   };
 }
 
+/**
+ * The trusted join base for a borrowed writer's journal segments.
+ *
+ * The app opened the writer with `join(base, relative_path)` and handed both
+ * the writer and that relative path to the kernel. The base is recovered from
+ * the explicitly supplied path pair, never from an untrusted locator row.
+ * Rotation keeps every segment in the configured directory, so the same base
+ * stays valid after the writer adopts a newer segment.
+ */
+function borrowedJournalBase(resources: JournalResources): string | null {
+  const normalized = resources.relativePath.replaceAll("\\", "/");
+  const segments = normalized.split("/");
+  if (segments.some((segment) => segment === "" || segment === "." || segment === "..")) {
+    return null;
+  }
+  let base = dirname(resources.writer.filePath);
+  for (let depth = 1; depth < segments.length; depth += 1) {
+    base = dirname(base);
+  }
+  const configuredPath = resolve(base, resources.relativePath);
+  if (dirname(configuredPath) !== dirname(resolve(resources.writer.filePath))) {
+    return null;
+  }
+  return base;
+}
+
 
 
 function createLedgerCommitter(
@@ -828,9 +943,55 @@ function oneRow<T>(connection: SqliteConnection, sql: string, params?: Readonly<
   return row === undefined ? null : (row as unknown as T);
 }
 
+/**
+ * The branch's config space, resolved the same way `event.ingest` resolves it
+ * for a session. A host attaches into `user` (or another non-default space)
+ * while the kernel starts from the `default` config; reading the startup
+ * config version here made `verifyFact` compare a `default` version against
+ * the event's `user` version and fail every verification with
+ * `E_VERSION_BINDING`. The session currently bound to the branch is primary;
+ * the newest event on the branch covers a branch whose session moved on.
+ */
+function branchConfigSpace(
+  connection: SqliteConnection,
+  branchId: Id<"br">,
+  fallback: string
+): string {
+  const session = oneRow<Row>(
+    connection,
+    `SELECT config_space FROM session
+      WHERE current_branch_id = :branch_id
+      ORDER BY last_seen_at DESC LIMIT 1`,
+    { branch_id: branchId }
+  );
+  if (session !== null) return asString(session, "config_space");
+  const event = oneRow<Row>(
+    connection,
+    `SELECT config_space FROM event_log
+      WHERE branch_id = :branch_id
+      ORDER BY commit_seq DESC LIMIT 1`,
+    { branch_id: branchId }
+  );
+  return event === null ? fallback : asString(event, "config_space");
+}
+
+/**
+ * Active config version for one config space. Prefers the committed profile,
+ * which is what `event.ingest` reads; the startup config is only a fallback for
+ * a space that has no committed profile (and whose events would be refused
+ * before they could reach verification).
+ */
+function configVersionForSpace(
+  connection: SqliteConnection,
+  configSpace: string,
+  config: EvoplugConfig
+): string {
+  const profile = readActiveConfigProfile(connection, configSpace);
+  return profile === null ? computeConfigVersion(config) : profile.config_version;
+}
+
 function createIdentityPort(options: KernelServiceOptions): LedgerIdentityReadPort {
   const { connection } = options;
-  const configVersion = computeConfigVersion(options.config);
   return {
     getSession: async (sessionId) => {
       const row = oneRow<Row>(
@@ -897,7 +1058,11 @@ function createIdentityPort(options: KernelServiceOptions): LedgerIdentityReadPo
         current_goal_revision: asNumber(row, "current_goal_revision"),
         current_goal_snapshot_id: asNullableString(row, "current_goal_snapshot_id") as Id<"gsnap"> | null,
         current_input_epoch: epoch?.epoch === null || epoch === undefined ? 1 : asNumber(epoch as Row, "epoch"),
-        current_config_version: configVersion,
+        current_config_version: configVersionForSpace(
+          connection,
+          branchConfigSpace(connection, branchId, options.config.config_space),
+          options.config
+        ),
         created_at: asNumber(row, "created_at"),
         updated_at: asNumber(row, "updated_at")
       };
@@ -1140,7 +1305,9 @@ function createLedgerPorts(
   options: KernelServiceOptions,
   proof: OriginProofPort | undefined,
   journal: JournalResources | null,
-  sourceRefs: SourceRefPort
+  sourceRefs: SourceRefPort,
+  blobWrite: BlobWritePort,
+  factVerificationStore: ReturnType<typeof createFndFactVerificationCommitPort> | null
 ): LedgerPorts {
   const { connection } = options;
   // The FND state-row port is the single typed write face: registry
@@ -1157,7 +1324,17 @@ function createLedgerPorts(
           blob_store: options.blob_store,
           now: options.now
         });
-
+  const readCurrentScope = (input: { readonly task_id: Id<"task">; readonly branch_id: Id<"br"> }) =>
+    readCurrentBindingSync({
+      connection,
+      task_id: input.task_id,
+      branch_id: input.branch_id,
+      config_version: configVersionForSpace(
+        connection,
+        branchConfigSpace(connection, input.branch_id, options.config.config_space),
+        options.config
+      )
+    });
   return {
     store: {
       appendStateRows: async (input) => {
@@ -1219,36 +1396,9 @@ function createLedgerPorts(
     },
     blobs: {
       putText: async (text) => {
-        const bytes = new TextEncoder().encode(text);
-        if (bytes.byteLength === 0) {
-          return fail(fieldError("text", "non_empty"));
-        }
-        const stored = await options.blob_store.put(bytes);
+        const stored = await blobWrite.putText(text);
         if (!stored.ok) return stored;
-        const sourceRef = `blob://${stored.value.hash}#bytes=0-${String(bytes.byteLength)}`;
-        // The metadata rows make the frozen text resolvable through the FND
-        // source port before the state-row batch that references it.
         try {
-          connection
-            .prepare(
-              `INSERT INTO blob (
-                 blob_hash, byte_length, relative_path, state, verified_at, created_at,
-                 deleted_at, deletion_reason
-               ) VALUES (
-                 :blob_hash, :byte_length, :relative_path, 'present', :now, :now, NULL, NULL
-               )
-               ON CONFLICT(blob_hash) DO UPDATE SET
-                 state = 'present',
-                 verified_at = excluded.verified_at,
-                 deleted_at = NULL,
-                 deletion_reason = NULL`
-            )
-            .run({
-              blob_hash: stored.value.hash,
-              byte_length: stored.value.byte_length,
-              relative_path: stored.value.relative_path,
-              now: options.now()
-            });
           connection
             .prepare(
               `INSERT INTO blob_ref (blob_hash, owner_type, owner_id, source_ref, created_at)
@@ -1256,32 +1406,46 @@ function createLedgerPorts(
                ON CONFLICT(blob_hash, owner_type, owner_id) DO NOTHING`
             )
             .run({
-              blob_hash: stored.value.hash,
-              owner_id: stored.value.hash,
-              source_ref: sourceRef,
+              blob_hash: stored.value.content_hash,
+              owner_id: stored.value.content_hash,
+              source_ref: stored.value.source_ref,
               now: options.now()
             });
         } catch {
           return fail(internalError("kernel.blob_metadata_write_failed"));
         }
-        return ok({
-          source_ref: sourceRef as SourceRef,
-          content_hash: stored.value.hash,
-          byte_length: bytes.byteLength
-        });
+        return stored;
       }
     },
     events: createEventLogPort(options),
     identity: createIdentityPort(options),
-    projection: createProjectionPort(options),
-    verificationCommit: {
-      commitVerification: async () =>
-        ({
-          ok: false,
-          commit_state: "not_written",
-          error: internalError("kernel.verification_commit_unavailable")
-        })
+    current_scope: {
+      read: async (input) => readCurrentScope(input)
     },
+    projection: createProjectionPort(options),
+    verificationCommit:
+      journal === null
+        ? {
+            commitVerification: async () =>
+              ({
+                ok: false,
+                commit_state: "not_written",
+                error: internalError("kernel.verification_commit_unavailable")
+              }) as const
+          }
+        : factVerificationStore === null
+          ? {
+              commitVerification: async () =>
+                ({
+                  ok: false,
+                  commit_state: "not_written",
+                  error: internalError("kernel.verification_commit_unavailable")
+                }) as const
+            }
+          : createFactVerificationCommitPort({
+              store: factVerificationStore,
+              scope_guard: { readCurrentBindingSync: readCurrentScope }
+            }),
     reservations: createReservationPort(options),
     sources: sourceRefs,
     proof:
@@ -1577,6 +1741,26 @@ interface KernelServiceRuntimePorts {
   readonly feedback_intake: FeedbackIntakePort | null;
   /** TaskOutcome intake; shares the W6 enable switch. */
   readonly outcome_intake: OutcomeIntake | null;
+  /** Post-ingest StateFact producer; `null` when the switch is off. */
+  readonly fact_producer: FactProducer | null;
+  /**
+   * Artifact capture prepare handle used only by the default online composer.
+   * It is an internal runtime seam, not an IPC/CLI/index surface. `null` for a
+   * custom service map or a disabled feedback/source feature.
+   */
+  readonly prepare_artifacts: Pick<ArtifactCapture, "prepare"> | null;
+  /**
+   * Kernel-private selector-only verifier. Absent when the shared FND store is
+   * unavailable. The trusted QP tail supplies the real bundle context.
+   */
+  readonly verify_plan_question:
+    | ((input: SelectorVerifyInput, context: {
+        readonly planner: QuestionPlanner;
+        readonly registry: OnlineQuestionTemplateRegistry;
+        readonly plans: QuestionPlanRepository;
+        readonly issues: IssueWriteRepository;
+      }) => Promise<Result<VerifierRegistryView, ErrorEnvelope>>)
+    | null;
   /** W5+W6 post-ACK fanout; `null` when neither hook is configured. */
   readonly post_commit: PostCommitPort | null;
   /**
@@ -1603,6 +1787,37 @@ interface KernelServiceRuntimePorts {
 export type KernelServices = KernelServicePorts & {
   readonly runtime: KernelServiceRuntimePorts;
 };
+
+function createCaptureLifecycle(capture: ArtifactCapture): {
+  readonly prepare: ArtifactCapture["prepare"];
+  close(): Promise<void>;
+} {
+  let state: "open" | "closing" | "closed" = "open";
+  let closePromise: Promise<void> | null = null;
+  const pending = new Set<Promise<unknown>>();
+  return {
+    prepare: (input) => {
+      if (state !== "open") {
+        return Promise.resolve(fail(internalError("kernel.capture_closed")));
+      }
+      const work = capture.prepare(input);
+      pending.add(work);
+      void work.finally(() => pending.delete(work));
+      return work;
+    },
+    close: () => {
+      if (closePromise !== null) return closePromise;
+      state = "closing";
+      closePromise = (async () => {
+        while (pending.size > 0) {
+          await Promise.allSettled([...pending]);
+        }
+        state = "closed";
+      })();
+      return closePromise;
+    }
+  };
+}
 
 export function createKernelServices(options: KernelServiceOptions): KernelServices {
   const { connection, config, now } = options;
@@ -1638,37 +1853,82 @@ export function createKernelServices(options: KernelServiceOptions): KernelServi
   const journalResources = openJournalResources(options);
   const ledgerCommitter =
     journalResources === null ? null : createLedgerCommitter(options, journalResources);
+  const defaultSourceRefs = createSourceRefPort({
+    connection,
+    blob_store: options.blob_store
+  });
   const sourceRefs: SourceRefPort =
     options.install_source_refs === undefined
-      ? createSourceRefPort({ connection, blob_store: options.blob_store })
+      ? defaultSourceRefs
       : {
           resolve: options.install_source_refs.resolve,
-          // A HOST-supplied resolver is read-only; the availability map is
-          // never used as a write path.
+          // A HOST-supplied resolver is read-only and scoped to install reads.
+          // Feedback/source/capture keep the kernel's default resolver.
           checkRetrievable: async () => new Map()
         };
-  const ledgerPorts = createLedgerPorts(options, options.proof, journalResources, sourceRefs);
+  const blobWrite = createBlobWritePort({
+    connection,
+    blob_store: options.blob_store,
+    now
+  });
+  const factVerificationStore =
+    journalResources === null
+      ? null
+      : createFndFactVerificationCommitPort({
+          connection,
+          writer: journalResources.writer,
+          relative_path: journalResources.relativePath,
+          blob_store: options.blob_store,
+          now
+        });
+  const ledgerPorts = createLedgerPorts(
+    options,
+    options.proof,
+    journalResources,
+    sourceRefs,
+    blobWrite,
+    factVerificationStore
+  );
+  const factService: FactService | null =
+    options.fact_producer === true && journalResources !== null
+      ? new FactService(ledgerPorts)
+      : null;
   // A dedicated W6 verifier scopes the proof to feedback/confirmation only;
   // the rest of the ledger keeps the shared option, which may be absent.
-  const feedbackLedgerPorts =
-    options.feedback_intake?.origin_proof === undefined
-      ? ledgerPorts
-      : { ...ledgerPorts, proof: options.feedback_intake.origin_proof };
+  const feedbackLedgerPorts: LedgerPorts = {
+    ...ledgerPorts,
+    sources: defaultSourceRefs,
+    ...(options.feedback_intake?.origin_proof === undefined
+      ? {}
+      : { proof: options.feedback_intake.origin_proof })
+  };
+  const requirementService = new RequirementService(feedbackLedgerPorts);
   const feedbackClassifier: FeedbackIntentClassifier | undefined =
     options.feedback_intake?.classifier ??
     (options.feedback_intake?.intent_model === undefined
       ? undefined
       : createFeedbackIntentClassifier({
           model: options.feedback_intake.intent_model,
-          sources: sourceRefs
+          sources: defaultSourceRefs
         }));
+  const requirementSource: RequirementSourceCommand | null =
+    options.feedback_intake?.enabled === true && journalResources !== null
+      ? createRequirementSourceCommand({
+          connection,
+          ledger: feedbackLedgerPorts,
+          requirements: requirementService,
+          sources: defaultSourceRefs
+        })
+      : null;
   const feedbackIntake: FeedbackIntakePort | null =
     options.feedback_intake?.enabled === true && journalResources !== null
       ? createFeedbackIntake({
           connection,
           ledger: feedbackLedgerPorts,
-          sources: sourceRefs,
+          sources: defaultSourceRefs,
           now,
+          requirements: requirementService,
+          ...(requirementSource === null ? {} : { requirement_source: requirementSource }),
           ...(feedbackClassifier === undefined ? {} : { classifier: feedbackClassifier }),
           ...(options.feedback_intake?.on_outcome === undefined
             ? {}
@@ -1690,6 +1950,28 @@ export function createKernelServices(options: KernelServiceOptions): KernelServi
           ...(options.feedback_intake?.on_outcome_evaluated === undefined
             ? {}
             : { on_evaluated: options.feedback_intake.on_outcome_evaluated })
+        })
+      : null;
+  const factProducer: FactProducer | null =
+    options.fact_producer === true && journalResources !== null
+      ? createFactProducer({
+          connection,
+          ledger: ledgerPorts,
+          ...(factService === null ? {} : { facts: factService }),
+          now,
+          on_error: (error) => {
+            try {
+              process.stderr.write(`${JSON.stringify({
+                level: "warn",
+                message: "kernel.fact_producer_failed",
+                code: error.code,
+                stage: error.stage,
+                details: error.details
+              })}\n`);
+            } catch {
+              // Diagnostics must never fail the producer.
+            }
+          }
         })
       : null;
   const feedbackRecovery: Promise<FeedbackRecoverySummary> | null =
@@ -1726,6 +2008,12 @@ export function createKernelServices(options: KernelServiceOptions): KernelServi
       run: (event) => outcomeIntake.onCommitted(event)
     });
   }
+  if (factProducer !== null) {
+    postCommitHooks.push({
+      name: "fact_producer",
+      run: (event) => factProducer.onCommitted(event)
+    });
+  }
   if (options.delivery_expiry_post_commit !== undefined) {
     postCommitHooks.push({
       name: "delivery_expiry",
@@ -1746,6 +2034,390 @@ export function createKernelServices(options: KernelServiceOptions): KernelServi
     ...(options.approved_roots === undefined ? {} : { approved_roots: options.approved_roots })
   });
   const rootResolver = createRootResolver({ registry: rootRegistry, now });
+  const captureApprovedRoots = createCaptureApprovedRootsReader({
+    connection,
+    registry: rootRegistry,
+    ...(options.approved_roots === undefined ? {} : { explicit: options.approved_roots })
+  });
+  // Kernel-private per-call transport for the prepared source context. The
+  // event-ingest handler reads it by the IPC context object identity; it is
+  // never part of params, draft, the receipt or logs.
+  const preparedContexts = new WeakMap<object, PreparedHostSourceContextInput>();
+  const prepareHostSourceContext = createHostSourceContextPreparer({
+    approved_roots: captureApprovedRoots,
+    registry: rootRegistry,
+    root_project_id: (rootId) => {
+      try {
+        const row = connection
+          .prepare<{ project_id: string | null }>(
+            "SELECT project_id FROM root_registration WHERE root_id = :root_id"
+          )
+          .get({ root_id: rootId });
+        return ok(row?.project_id ?? null);
+      } catch {
+        return {
+          ok: false,
+          status: "rejected",
+          error: hostSourceContextProjectReadError()
+        };
+      }
+    },
+    now
+  });
+  function eraSegmentPaths(firstPath: string): readonly string[] {
+    const name = basename(firstPath);
+    const match = /^journal-(\d{6})\.rsij$/.exec(name);
+    const directory = dirname(firstPath);
+    if (match === null) return [firstPath];
+    const last = Number(match[1]);
+    let first = last;
+    while (first > 0) {
+      const previous = join(directory, `journal-${String(first - 1).padStart(6, "0")}.rsij`);
+      if (!existsSync(previous)) break;
+      first -= 1;
+    }
+    const paths: string[] = [];
+    for (let sequence = first; sequence <= last; sequence += 1) {
+      paths.push(join(directory, `journal-${String(sequence).padStart(6, "0")}.rsij`));
+    }
+    return paths;
+  }
+
+  async function selectCommittedSourceContext(input: {
+    readonly event_id: Id<"ev">;
+    readonly event_key: Hash;
+    readonly raw_hash: Hash;
+    readonly content_hash: Hash | null;
+    readonly identity: import("./host-source-context.js").HostSourceContextIdentity;
+    readonly signal?: AbortSignal;
+    readonly deadline_ms?: number;
+  }): Promise<HostSourceContextSelection> {
+    const commit = connection
+      .prepare<{
+        journal_id: string;
+        commit_seq: number;
+        blob_hashes_json: string;
+        batch_hash: string | null;
+        batch_first_commit_seq: number | null;
+        batch_ordinal: number | null;
+      }>(
+        `SELECT journal_id, commit_seq, blob_hashes_json, batch_hash,
+                batch_first_commit_seq, batch_ordinal
+           FROM commit_record WHERE event_id = :event_id`
+      )
+      .get({ event_id: input.event_id });
+    if (commit === undefined) {
+      return {
+        ok: false,
+        status: "rejected",
+        reason: "missing",
+        error: makeErrorEnvelope({
+          code: "E_ROOT_UNAVAILABLE",
+          category: "source",
+          message_key: "error.e_root_unavailable",
+          stage: "host_source_context",
+          retryable: false,
+          side_effect: "none",
+          details: { kind: "internal", incident_id: "host_source_context.commit_record_missing" }
+        })
+      };
+    }
+    let committedBlobHashes: Hash[] = [];
+    try {
+      const parsed: unknown = JSON.parse(commit.blob_hashes_json);
+      if (Array.isArray(parsed) && parsed.every(isHashValue)) {
+        committedBlobHashes = parsed;
+      } else {
+        return {
+          ok: false,
+          status: "rejected",
+          reason: "malformed_extra",
+          error: makeErrorEnvelope({
+            code: "E_CONFLICT",
+            category: "conflict",
+            message_key: "error.conflict",
+            stage: "host_source_context",
+            retryable: false,
+            side_effect: "none",
+            details: { kind: "internal", incident_id: "host_source_context.blob_hashes_invalid" }
+          })
+        };
+      }
+    } catch {
+      return {
+        ok: false,
+        status: "rejected",
+        reason: "malformed_extra",
+        error: makeErrorEnvelope({
+          code: "E_CONFLICT",
+          category: "conflict",
+          message_key: "error.conflict",
+          stage: "host_source_context",
+          retryable: false,
+          side_effect: "none",
+          details: { kind: "internal", incident_id: "host_source_context.blob_hashes_invalid" }
+        })
+      };
+    }
+    const missing = (): HostSourceContextSelection => ({
+      ok: false,
+      status: "rejected",
+      reason: "missing",
+      error: makeErrorEnvelope({
+        code: "E_ROOT_UNAVAILABLE",
+        category: "source",
+        message_key: "error.e_root_unavailable",
+        stage: "host_source_context",
+        retryable: false,
+        side_effect: "none",
+        details: { kind: "internal", incident_id: "host_source_context.frame_unavailable" }
+      })
+    });
+    const state = readJournalState(connection, commit.journal_id);
+    if (state === null) return missing();
+    const layout = options.layout ?? homeLayout(options.home);
+    const borrowed =
+      journalResources !== null &&
+      journalResources.writer.journalId === commit.journal_id
+        ? journalResources
+        : null;
+    const firstPath =
+      borrowed === null
+        ? join(layout.journal_dir, state.relative_path)
+        : borrowed.writer.filePath;
+    const lookupFailure = (error: ErrorEnvelope): HostSourceContextSelection => ({
+      ok: false,
+      status: "rejected",
+      reason: "lookup_error",
+      error
+    });
+    const target = { commit_seq: commit.commit_seq, event_id: input.event_id };
+    const budget = {
+      max_bytes: JOURNAL_MAX_PAYLOAD_BYTES,
+      deadline_ms: input.deadline_ms ?? 2_000,
+      ...(input.signal === undefined ? {} : { signal: input.signal })
+    };
+    let locator: Result<FrameLocatorRow | null, ErrorEnvelope>;
+    try {
+      locator = readFrameLocator(connection, commit.journal_id, commit.commit_seq);
+    } catch (error) {
+      return lookupFailure(
+        isErrorEnvelope(error)
+          ? error
+          : mapSqliteFailure(error, "host_source_context", "read_frame_locator")
+      );
+    }
+    if (!locator.ok) return lookupFailure(locator.error);
+    let frame: JournalFrameRecord;
+    if (locator.value === null) {
+      let segments: { readonly path: string; readonly journal_id: string }[];
+      try {
+        segments = eraSegmentPaths(firstPath).map((path) => ({
+          path,
+          journal_id: commit.journal_id
+        }));
+      } catch {
+        return missing();
+      }
+      const found = await lookupJournalFrame({
+        segments,
+        target,
+        budget: { ...budget, max_frames: commit.commit_seq }
+      });
+      if (!found.ok) return lookupFailure(found.error);
+      if (found.value === null) return missing();
+      frame = found.value.frame;
+    } else {
+      const base = borrowed === null ? layout.journal_dir : borrowedJournalBase(borrowed);
+      if (base === null) return missing();
+      const resolved = resolveFrameLocatorPath(base, locator.value);
+      if (!resolved.ok) return lookupFailure(resolved.error);
+      const found = await lookupJournalFrame({
+        segments: [
+          {
+            path: resolved.value.path,
+            start_offset: Number(locator.value.frame_offset),
+            journal_id: commit.journal_id
+          }
+        ],
+        target,
+        budget: { ...budget, max_frames: 1 }
+      });
+      if (!found.ok) return lookupFailure(found.error);
+      if (found.value === null) {
+        return lookupFailure(
+          storageError({
+            code: "E_STORAGE_CORRUPT",
+            stage: "storage.journal_locator",
+            details: { kind: "internal", incident_id: "host_source_context.locator_frame_missing" },
+            side_effect: "none"
+          })
+        );
+      }
+      let validated: Result<JournalFrameRecord, ErrorEnvelope>;
+      try {
+        validated = validateFrameLocatorRecord({
+          source: connection,
+          journal_id: commit.journal_id,
+          locator: locator.value,
+          target,
+          frame: found.value.frame
+        });
+      } catch (error) {
+        return lookupFailure(
+          isErrorEnvelope(error)
+            ? error
+            : mapSqliteFailure(error, "host_source_context", "validate_frame_locator")
+        );
+      }
+      if (!validated.ok) return lookupFailure(validated.error);
+      frame = validated.value;
+    }
+    const ordinal = commit.commit_seq - frame.commit_seq;
+    if (
+      ordinal < 0 ||
+      frame.event_ids[ordinal] !== input.event_id ||
+      frame.event_ids.length !== frame.commit_seq_span
+    ) {
+      return {
+        ok: false,
+        status: "rejected",
+        reason: "frame_mismatch",
+        error: makeErrorEnvelope({
+          code: "E_CONFLICT",
+          category: "conflict",
+          message_key: "error.conflict",
+          stage: "host_source_context",
+          retryable: false,
+          side_effect: "none",
+          details: { kind: "internal", incident_id: "host_source_context.frame_member_mismatch" }
+        })
+      };
+    }
+    let memberHash: Hash;
+    let memberBlobHashes: readonly Hash[];
+    if ("members" in frame.payload) {
+      const member = frame.payload.members[ordinal];
+      if (
+        member === undefined ||
+        !isHashValue(member.event_hash) ||
+        commit.batch_hash === null ||
+        commit.batch_hash !== frame.payload.batch_hash ||
+        commit.batch_first_commit_seq !== frame.commit_seq ||
+        commit.batch_ordinal !== ordinal
+      ) {
+        return {
+          ok: false,
+          status: "rejected",
+          reason: "frame_mismatch",
+          error: makeErrorEnvelope({
+            code: "E_CONFLICT",
+            category: "conflict",
+            message_key: "error.conflict",
+            stage: "host_source_context",
+            retryable: false,
+            side_effect: "none",
+            details: { kind: "internal", incident_id: "host_source_context.frame_batch_mismatch" }
+          })
+        };
+      }
+      memberHash = member.event_hash;
+      memberBlobHashes = member.blob_hashes;
+    } else {
+      if (
+        ordinal !== 0 ||
+        !isHashValue(frame.payload.event_hash) ||
+        commit.batch_hash !== null ||
+        commit.batch_first_commit_seq !== null ||
+        commit.batch_ordinal !== null
+      ) {
+        return {
+          ok: false,
+          status: "rejected",
+          reason: "frame_mismatch",
+          error: makeErrorEnvelope({
+            code: "E_CONFLICT",
+            category: "conflict",
+            message_key: "error.conflict",
+            stage: "host_source_context",
+            retryable: false,
+            side_effect: "none",
+            details: { kind: "internal", incident_id: "host_source_context.frame_single_mismatch" }
+          })
+        };
+      }
+      memberHash = frame.payload.event_hash;
+      memberBlobHashes = frame.payload.blob_hashes;
+    }
+    const frameBlobHashes = [...memberBlobHashes].sort(compareUtf8);
+    const recordBlobHashes = [...committedBlobHashes].sort(compareUtf8);
+    if (
+      frameBlobHashes.length !== recordBlobHashes.length ||
+      frameBlobHashes.some((hash, index) => hash !== recordBlobHashes[index])
+    ) {
+      return {
+        ok: false,
+        status: "rejected",
+        reason: "hash_mismatch",
+        error: makeErrorEnvelope({
+          code: "E_CONFLICT",
+          category: "conflict",
+          message_key: "error.conflict",
+          stage: "host_source_context",
+          retryable: false,
+          side_effect: "none",
+          details: { kind: "internal", incident_id: "host_source_context.frame_closure_mismatch" }
+        })
+      };
+    }
+    return selectHostSourceContext({
+      expected: {
+        event_id: input.event_id,
+        event_key: input.event_key,
+        event_hash: memberHash,
+        raw_hash: input.raw_hash,
+        content_hash: input.content_hash,
+        identity: input.identity
+      },
+      blob_hashes: memberBlobHashes,
+      read_blob: (hash) => options.blob_store.read(hash)
+    });
+  }
+
+  const verificationWorkspace = createWorkspaceReadPort({
+    roots: createWorkspaceRootsFromRegistry({
+      connection,
+      registry: rootRegistry
+    }),
+    now
+  });
+  const artifactCapture: ArtifactCapture | null =
+    factService !== null && options.feedback_intake?.enabled === true
+      ? createArtifactCapture({
+          connection,
+          events: ledgerPorts.events,
+          facts: factService,
+          fact_read: {
+            readFacts: (query) => ledgerReadService.readFacts(query)
+          },
+          blobs: blobWrite,
+          sources: defaultSourceRefs,
+          roots: createCaptureRootReadPort({
+            connection,
+            registry: rootRegistry,
+            resolver: rootResolver,
+            contexts: selectCommittedSourceContext
+          }),
+          workspace: verificationWorkspace,
+          current_scope: createCaptureCurrentScopeReadPort({
+            connection,
+            identity: ledgerPorts.identity
+          }),
+          approved_roots: captureApprovedRoots,
+          now
+        })
+      : null;
+  const captureLifecycle = artifactCapture === null ? null : createCaptureLifecycle(artifactCapture);
   const installReadiness =
     options.install_readiness ??
     createInstallReadinessPort({ connection, source_refs: sourceRefs });
@@ -1822,7 +2494,8 @@ export function createKernelServices(options: KernelServiceOptions): KernelServi
     connection,
     blob_store: options.blob_store,
     now,
-    commit
+    commit,
+    prompt_reminder: options.prompt_reminder === true
   });
 
   const services: KernelServicePorts = {
@@ -1835,6 +2508,7 @@ export function createKernelServices(options: KernelServiceOptions): KernelServi
       config,
       now,
       identity: identityService,
+      private_prepared_contexts: preparedContexts,
       ...(options.proof === undefined ? {} : { proof: options.proof }),
       ...(journalResources === null
         ? {}
@@ -2261,6 +2935,13 @@ export function createKernelServices(options: KernelServiceOptions): KernelServi
       ) {
         return fail(fieldError("$", "budget_claim_shape"));
       }
+      // `deadline_ms` is an absolute Unix epoch millisecond value. A value
+      // below `now`, or a small relative duration (for example 60_000), is a
+      // caller shape error rather than a budget policy rejection.
+      const nowMs = options.now();
+      if (request.deadline_ms < nowMs || request.deadline_ms < 1_000_000_000_000) {
+        return fail(fieldError("deadline_ms", "absolute_epoch_ms"));
+      }
       const reservationRow = oneRow<Row>(
         connection,
         "SELECT * FROM budget_reservation WHERE reservation_id = :reservation_id",
@@ -2591,6 +3272,7 @@ export function createKernelServices(options: KernelServiceOptions): KernelServi
       now,
       home: options.home,
       ...(options.layout === undefined ? {} : { layout: options.layout }),
+      ...(journalResources === null ? {} : { journal: journalResources.committer }),
       ...(options.write_root_resolver === undefined
         ? { root_resolver: rootResolver }
         : { root_resolver: options.write_root_resolver })
@@ -3205,22 +3887,32 @@ export function createKernelServices(options: KernelServiceOptions): KernelServi
   // call time so a post-composition online-pipeline wrapper is honoured.
   const hostRuntimeClientId = newId("adp");
   const hostRuntimeIngest = async (
-    draft: EventDraft
+    draft: EventDraft,
+    prepared_context?: PreparedHostSourceContextInput | null,
+    transport?: { readonly signal?: AbortSignal; readonly remaining_ms?: number }
   ): Promise<Result<IngestReceipt, ErrorEnvelope>> => {
     const handler = services["event.ingest"];
     if (handler === undefined) {
       return fail(internalError("kernel.host_runtime_ingest_unavailable"));
     }
-    return handler({
+    const callContext = {
       request_id: newId("ipc"),
-      method: "event.ingest",
+      method: "event.ingest" as const,
       params: { draft },
       client_id: hostRuntimeClientId,
       connection_id: "kernel:host_runtime",
-      client_kind: "worker",
-      remaining_ms: 600_000,
-      signal: new AbortController().signal
-    });
+      client_kind: "worker" as const,
+      remaining_ms: transport?.remaining_ms ?? 600_000,
+      signal: transport?.signal ?? new AbortController().signal
+    };
+    if (prepared_context !== undefined && prepared_context !== null) {
+      preparedContexts.set(callContext, prepared_context);
+    }
+    try {
+      return await handler(callContext);
+    } finally {
+      preparedContexts.delete(callContext);
+    }
   };
   const hostRuntime = createHostRuntimeServices({
     connection,
@@ -3231,6 +3923,7 @@ export function createKernelServices(options: KernelServiceOptions): KernelServi
     installation_config_allowed: (registration_hash, config_hash) =>
       hostInstallationAllows(options.home, registration_hash, config_hash),
     ingest: hostRuntimeIngest,
+    prepare_source_context: prepareHostSourceContext,
     ...(options.host_runtime_call_resolver === undefined
       ? {}
       : { call_resolver: options.host_runtime_call_resolver }),
@@ -3243,6 +3936,21 @@ export function createKernelServices(options: KernelServiceOptions): KernelServi
     ...(options.host_runtime_upload_diagnostic === undefined
       ? {}
       : { upload_diagnostic: options.host_runtime_upload_diagnostic }),
+    ...(options.source_upload_preparation === undefined
+      ? {}
+      : {
+          prepare_source_upload: async (input: Parameters<SourceUploadPreparation>[0]) => {
+            const prepare = options.source_upload_preparation?.();
+            if (prepare === null || prepare === undefined) {
+              return {
+                ok: false as const,
+                status: "degraded" as const,
+                error: internalError("kernel.source_upload_preparation_unavailable")
+              };
+            }
+            return prepare(input);
+          }
+        }),
     now,
     ...(options.host_runtime_limits === undefined ? {} : { limits: options.host_runtime_limits })
   });
@@ -3251,24 +3959,79 @@ export function createKernelServices(options: KernelServiceOptions): KernelServi
   let disposed: Promise<void> | null = null;
   function dispose(): Promise<void> {
     disposed ??= (async () => {
+      // Stop accepting capture work before the first await. Already-started
+      // prepares are drained below before an owned writer is closed.
+      const closeCapture = captureLifecycle?.close() ?? Promise.resolve();
       // Appendix P: stop scheduling new batches before draining the ones that
       // already run, so dispose observes a fixed amount of work.
+      // Close the intake before the first await so no new source/legacy work
+      // can enter while the recovery worker is stopping.
+      feedbackIntake?.close();
       await feedbackRecoveryWorker?.stop();
       // Wait for post-commit work first: its feedback hook feeds the same
       // intake queue, and the recovery scan (when enabled) is already a queue
       // unit, so the intake drain below observes it as well.
       await postCommit?.drain();
+      await factProducer?.drain();
+      await closeCapture;
       await feedbackIntake?.drain();
       if (journalResources?.owned === true) journalResources.writer.close();
     })();
     return disposed;
   }
 
+  const verificationScopeGuard = {
+    readCurrentBindingSync: (input: { readonly task_id: Id<"task">; readonly branch_id: Id<"br"> }) =>
+      readCurrentBindingSync({
+        connection,
+        task_id: input.task_id,
+        branch_id: input.branch_id,
+        config_version: configVersionForSpace(
+          connection,
+          branchConfigSpace(connection, input.branch_id, options.config.config_space),
+          options.config
+        )
+      })
+  };
+  const verificationStore = factVerificationStore;
+  const verifyPlanQuestion: KernelServiceRuntimePorts["verify_plan_question"] =
+    verificationStore === null
+      ? null
+      : async (input, context) => {
+          const selector = createVerificationSelectorReader({
+            planner: context.planner,
+            registry: context.registry,
+            ledger: ledgerReadService,
+            requirement_sources: ledgerPorts.projection,
+            scope: verificationScopeGuard
+          });
+          const checker = createFixedArtifactChecker({
+            sources: defaultSourceRefs,
+            roots: rootResolver,
+            workspace: verificationWorkspace,
+            blobs: blobWrite,
+            monotonic: () => performance.now()
+          });
+          const coordinator = createVerificationCoordinator({
+            selector,
+            checker,
+            ledgerPorts,
+            store: verificationStore,
+            scope_guard: verificationScopeGuard,
+            roots: rootResolver,
+            monotonic: () => performance.now()
+          });
+          return coordinator.verify(input);
+        };
+
   const runtime: KernelServiceRuntimePorts = {
     decision: decisionDelivery.decision,
     delivery: decisionDelivery.delivery,
     feedback_intake: feedbackIntake,
     outcome_intake: outcomeIntake,
+    fact_producer: factProducer,
+    prepare_artifacts: captureLifecycle === null ? null : { prepare: captureLifecycle.prepare },
+    verify_plan_question: verifyPlanQuestion,
     post_commit: postCommit,
     feedback_recovery: feedbackRecovery,
     feedback_recovery_worker: feedbackRecoveryWorker,

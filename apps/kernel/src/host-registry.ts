@@ -459,6 +459,12 @@ interface HostAdapterRegistryOptions {
    * needed to reconstruct the managed entry values. Attach must not enable this
    * because a stale installed artifact must never supply files for a new
    * attach.
+   *
+   * Because this flag is set only for detach, it also covers a host directory
+   * (or its installed manifest) the user already deleted: the plan then keeps
+   * the declared target paths with an empty member list. Detach removes by the
+   * recorded `install_path` rows and installed hashes, so an empty member list
+   * never widens the removal or overwrites user content.
    */
   readonly resolve_installed_artifact?: boolean;
   /**
@@ -757,6 +763,28 @@ export function attachDefaults(host_id: string): HostAttachDefaults | null {
   };
 }
 
+/**
+ * Hosts whose user-facing entry is the TUI. `setup` registers these as
+ * `interactive` so the native confirmation dialog has a UI surface. The
+ * `attach` command keeps each adapter's declared `default_mode`.
+ */
+const SETUP_TUI_HOSTS: ReadonlySet<string> = new Set([
+  "pi",
+  "oh-my-pi",
+  "step-code",
+  "opencode",
+  "claude-code",
+  "codex"
+]);
+
+/** Defaults for `evolve setup <host>`: TUI hosts register as interactive. */
+export function setupDefaults(host_id: string): HostAttachDefaults | null {
+  const defaults = attachDefaults(host_id);
+  if (defaults === null) return null;
+  if (!SETUP_TUI_HOSTS.has(defaults.host_id)) return defaults;
+  return { ...defaults, mode: "interactive" };
+}
+
 function expandTemplate(
   template: string,
   hostEnv: Readonly<Record<string, string | undefined>>
@@ -771,6 +799,9 @@ function expandTemplate(
     return null;
   }
   const xdgConfig = envPath("XDG_CONFIG_HOME", join(home, ".config"));
+  // OpenCode's explicit variable names the complete config directory, while
+  // XDG_CONFIG_HOME names its parent directory.
+  const opencodeConfigDir = envPath("OPENCODE_CONFIG_DIR", join(xdgConfig, "opencode"));
   const codexHome = envPath("CODEX_HOME", join(home, ".codex"));
   // oh-my-pi takes its agent directory from `PI_CODING_AGENT_DIR`; a named
   // `OMP_PROFILE` resolves under `<home>/.omp/profiles/<name>/agent`. The
@@ -792,6 +823,7 @@ function expandTemplate(
     ["$CLAUDE_CONFIG_DIR", envPath("CLAUDE_CONFIG_DIR", join(home, ".claude"))],
     ["$OH_PERSISTENCE_DIR", envPath("OH_PERSISTENCE_DIR", join(home, ".openhands"))],
     ["$XDG_CONFIG_HOME", xdgConfig],
+    ["$OPENCODE_CONFIG_DIR", opencodeConfigDir],
     ["$CODEX_HOME", codexHome],
     ["$PROJECT", project],
     ["$HOME", home]
@@ -880,7 +912,13 @@ function buildPlan(
   target: RegistrationTarget,
   artifactTarget: HostRegistrationTargetArtifact,
   releaseArtifact: ReleaseArtifact | null,
-  hostEnv: Readonly<Record<string, string | undefined>>
+  hostEnv: Readonly<Record<string, string | undefined>>,
+  /**
+   * Detach-only: the installed artifact root may already be gone. Detach
+   * needs the declared paths to find the `install_path` rows it still owns,
+   * not the artifact contents, so a missing source must not block it.
+   */
+  allowMissingArtifactSource: boolean
 ): HostAttachTargetPlan | ErrorEnvelope {
   const path = expandTemplate(artifactTarget.path_template, hostEnv);
   if (path === null) {
@@ -928,12 +966,18 @@ function buildPlan(
       if (files.some((file) => file.content.includes(HOST_REGISTRATION_COMMAND_PLACEHOLDER))) {
         return registryError("E_ARTIFACT_MISMATCH", "artifact_dir", "artifact_source_required");
       }
+    } else if (allowMissingArtifactSource) {
+      // Detach still needs the declared target path to locate the rows it
+      // wrote; removing the artifact source only drops the file payload.
+      files = [];
     } else {
       return registryError("E_ARTIFACT_MISMATCH", "artifact_dir", "artifact_source_required");
     }
-    const invalidFiles = validatePlanFiles(files);
-    if (invalidFiles !== null) {
-      return invalidFiles;
+    if (files.length > 0) {
+      const invalidFiles = validatePlanFiles(files);
+      if (invalidFiles !== null) {
+        return invalidFiles;
+      }
     }
     let metaDir: string | undefined;
     if (singleFile && releaseArtifact !== null) {
@@ -946,11 +990,15 @@ function buildPlan(
       write_mode: artifactTarget.write_mode,
       root_path: rootPath,
       ...(metaDir === undefined ? {} : { runtime_meta_dir: metaDir }),
-      files: files.map((file) => ({
-        relative_path: file.relative_path,
-        content: file.content,
-        mode: file.mode
-      })),
+      ...(files.length === 0
+        ? {}
+        : {
+            files: files.map((file) => ({
+              relative_path: file.relative_path,
+              content: file.content,
+              mode: file.mode
+            }))
+          }),
       requires_trust: artifactTarget.requires_trust,
       trust_state: artifactTarget.trust_state
     };
@@ -1270,7 +1318,13 @@ export function createHostAdapterRegistry(
             error: registryError("E_TARGET_NOT_DECLARED", "target_id", artifactTarget.target_id)
           };
         }
-        const plan = buildPlan(declaredTarget, artifactTarget, releaseArtifact, hostEnv);
+        const plan = buildPlan(
+          declaredTarget,
+          artifactTarget,
+          releaseArtifact,
+          hostEnv,
+          options.resolve_installed_artifact === true
+        );
         if ("code" in plan) {
           return { ok: false, status: "rejected", error: plan };
         }

@@ -8,9 +8,9 @@
  * `HostAdapterError` vocabulary.
  */
 
-import { appendFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   canonicalJson,
   canonicalJsonText,
@@ -29,6 +29,8 @@ import {
   type ContentUpload,
   type HostAdapterError,
   type HostEventRejection,
+  type HostMode,
+  type HostRuntimeReadyRequest,
   type HostRuntimeReadyResult,
   type NativeIds,
   type RawHostEventUpload,
@@ -46,6 +48,7 @@ import {
 import {
   computeHostRuntimeConfigHash
 } from "./config.js";
+import { ensureKernelRunning } from "./kernel-launch.js";
 import {
   HostRuntimeClient,
   hostRuntimeIdempotencyKey
@@ -108,6 +111,19 @@ interface HostRuntimeHooks {
   readonly upload_queue_capacity?: number;
   /** Upper bound applied on top of the ready limit. */
   readonly poll_wait_max_ms?: number;
+  /** Set false to skip the attach-written kernel auto-launch (tests). */
+  readonly ensure_kernel?: boolean;
+  /** Upper bound the host may spend waiting for a started kernel. */
+  readonly kernel_launch_wait_ms?: number;
+  /**
+   * The host process really exposes a live TUI dialog (`hasUI` or an
+   * equivalent process-level signal). `ready` then reports `mode=interactive`
+   * even when attach registered print/exec/server, so the kernel can enable
+   * native confirmations. `config_space` stays the registered one.
+   */
+  readonly interactive?: boolean;
+  /** Test/diagnostic seam: observes the exact ready request before connect. */
+  readonly on_ready?: (payload: HostRuntimeReadyRequest) => void;
   readonly onCall?: (call: RuntimeCall) => void | Promise<void>;
   readonly onShutdown?: () => void;
   readonly onError?: (error: HostAdapterError) => void;
@@ -244,6 +260,16 @@ function nowMs(hooks: HostRuntimeHooks): number {
   return hooks.now === undefined ? Date.now() : hooks.now();
 }
 
+/**
+ * Effective mode for `ready`. A live TUI is authoritative over the mode attach
+ * happened to register (a user can attach without `--mode` and still sit in
+ * the TUI). The registration hash and `config_space` are unchanged, so the
+ * kernel matches the existing applied registration.
+ */
+export function runtimeReadyMode(configMode: HostMode, interactive: boolean): HostMode {
+  return interactive ? "interactive" : configMode;
+}
+
 function traceStart(message: string): void {
   if (process.env["EVOPLUG_DEBUG_IPC"] !== "1") return;
   try {
@@ -301,9 +327,24 @@ interface RuntimeCallDiagnostic {
   readonly binding_key: Hash;
 }
 
+/**
+ * Optional user-facing hint carried by a delivery call (`prompt_reminder`).
+ *
+ * The text is host UI only. It is never appended to `call.content.text`, so it
+ * cannot reach the model context; entries display it after the delivery is
+ * reported. Unknown, empty, oversized or malformed values are ignored.
+ */
+export function deliveryNotifyUser(call: RuntimeCall): string | null {
+  if (call.kind !== "deliver") return null;
+  const value = call.request.notify_user;
+  if (typeof value !== "string") return null;
+  const text = value.trim();
+  if (text.length === 0 || text.length > 2_000 || !isWellFormedUnicode(text)) return null;
+  return text;
+}
+
 /** Builds the runtime-call diagnostic; `null` for calls handled elsewhere. */
-export function runtimeCallDiagnostic(
-  call: RuntimeCall,
+export function runtimeCallDiagnostic(  call: RuntimeCall,
   observedAt: number = Date.now()
 ): RuntimeCallDiagnostic | null {
   if (call.kind !== "probe") {
@@ -716,6 +757,44 @@ function localFailure(
  * the upload/poll/result surface. Any artifact or identity mismatch fails
  * before the socket is opened or after a failed ready, and the client closes.
  */
+const LAUNCH_NOTICE_WINDOW_MS = 10 * 60_000;
+
+/**
+ * One short, credential-free notice per native session when the kernel cannot
+ * start. A one-shot hook process would otherwise repeat the line for every
+ * hook in the same session, so a small marker under `runtime/` dedupes across
+ * processes for ten minutes. If the marker cannot be read or written the
+ * notice is printed every time instead.
+ */
+export function noticeLaunchFailure(config: HostRuntimeConfig, sessionKey: string): void {
+  const path = join(config.ipc.evoplug_home, "runtime", "launch-notice.json");
+  const now = Date.now();
+  try {
+    const previous = JSON.parse(readFileSync(path, "utf8")) as {
+      native_session_id?: unknown;
+      at?: unknown;
+    };
+    if (
+      previous.native_session_id === sessionKey &&
+      typeof previous.at === "number" &&
+      now - previous.at < LAUNCH_NOTICE_WINDOW_MS
+    ) {
+      return;
+    }
+  } catch {
+    // Absent or unreadable marker: print the notice.
+  }
+  process.stderr.write(
+    "evoplug: 内核启动失败，本次会话的复盘与投递不可用；请运行 evolve doctor 检查 EVOPLUG_HOME 与运行时。\n"
+  );
+  try {
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    writeFileSync(path, `${JSON.stringify({ native_session_id: sessionKey, at: now })}\n`, { mode: 0o600 });
+  } catch {
+    // No marker: the next hook prints again.
+  }
+}
+
 export async function startHostRuntime(
   options: StartHostRuntimeOptions
 ): Promise<StartHostRuntimeResult> {
@@ -787,25 +866,24 @@ export async function startHostRuntime(
   }
 
   const configHash = computeHostRuntimeConfigHash(config);
-  const connected = await HostRuntimeClient.connect(config, {
-    product_version: hooks.product_version ?? "0.0.0",
-    pid
-  });
-  if (!connected.ok) {
+  // Attach records the kernel argv so a host without a running `serve` can
+  // start one. A failure here never fails the runtime: the host keeps working
+  // and the next hook (or next hook process) retries.
+  if (hooks.ensure_kernel !== false && config.kernel_launch !== undefined) {
+    const launched = await ensureKernelRunning(config, {
+      ...(hooks.kernel_launch_wait_ms === undefined
+        ? {}
+        : { wait_ms: hooks.kernel_launch_wait_ms })
+    });
     if (process.env["EVOPLUG_DEBUG_IPC"] === "1") {
       process.stderr.write(
-        `evoplug debug ipc connect code=${connected.error.code} stage=${connected.error.stage}\n`
+        `evoplug debug ipc kernel_launch state=${launched.state} pid=${String(launched.pid ?? "none")} detail=${String(launched.detail ?? "none")}\n`
       );
-      traceStart(`connect code=${connected.error.code} stage=${connected.error.stage} details=${JSON.stringify(connected.error.details)} home=${config.ipc.evoplug_home}`);
     }
-    return {
-      ok: false,
-      issues: [],
-      error: mapIpcErrorToHostAdapterError(connected.error, nowMs(hooks))
-    };
+    if (launched.state === "failed") {
+      noticeLaunchFailure(config, scope.instance_key ?? `pid:${String(pid)}`);
+    }
   }
-  const client = connected.value;
-
   const readyKey =
     hooks.ready_idempotency_key ??
     hostRuntimeIdempotencyKey(
@@ -817,7 +895,7 @@ export async function startHostRuntime(
     schema_version: "rsi.host_runtime_ready/1" as const,
     registration_hash: config.registration_hash,
     host_id: config.host_id,
-    mode: config.mode,
+    mode: runtimeReadyMode(config.mode, hooks.interactive === true),
     config_space: config.config_space,
     adapter_id: config.adapter_id,
     adapter_version: config.adapter_version,
@@ -834,6 +912,25 @@ export async function startHostRuntime(
     pid,
     started_at: startedAt
   };
+  hooks.on_ready?.(readyPayload);
+  const connected = await HostRuntimeClient.connect(config, {
+    product_version: hooks.product_version ?? "0.0.0",
+    pid
+  });  if (!connected.ok) {
+    if (process.env["EVOPLUG_DEBUG_IPC"] === "1") {
+      process.stderr.write(
+        `evoplug debug ipc connect code=${connected.error.code} stage=${connected.error.stage}\n`
+      );
+      traceStart(`connect code=${connected.error.code} stage=${connected.error.stage} details=${JSON.stringify(connected.error.details)} home=${config.ipc.evoplug_home}`);
+    }
+    return {
+      ok: false,
+      issues: [],
+      error: mapIpcErrorToHostAdapterError(connected.error, nowMs(hooks))
+    };
+  }
+  const client = connected.value;
+
   const ready = await client.ready(readyPayload, readyKey);
   if (!ready.ok) {
     if (process.env["EVOPLUG_DEBUG_IPC"] === "1") {

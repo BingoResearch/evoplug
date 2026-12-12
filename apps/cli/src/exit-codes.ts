@@ -51,14 +51,18 @@ const UNAVAILABLE_CODES: ReadonlySet<string> = new Set([
   "E_SCHEMA_MAJOR_UNSUPPORTED",
   "E_LEGACY_READ_ONLY",
   "E_IPC_DISCONNECTED",
-  "E_IPC_METHOD_UNKNOWN"
+  "E_IPC_METHOD_UNKNOWN",
+  "E_UNSUPPORTED",
+  "E_TARGET_NOT_DECLARED",
+  "E_ADAPTER_MISMATCH"
 ]);
 
 const CONFLICT_CODES: ReadonlySet<string> = new Set([
   "E_INSTALL_CONFLICT",
   "E_UNINSTALL_NONMANAGED",
   "E_PATH_ESCAPE",
-  "E_IPC_AUTH"
+  "E_IPC_AUTH",
+  "E_CONFLICT"
 ]);
 
 /** Maps one failed `Result` to the documented exit code. */

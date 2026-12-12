@@ -47,7 +47,9 @@ export {
   estimateBudget,
   estimateBudgetForShard,
   estimateSemanticBudget,
+  estimateSemanticBudgetForShard,
   registerShardBudgetMetrics,
+  registerShardSemanticRequest,
   shardBudgetMetrics,
   type ShardBudgetMetrics,
 } from "./budget-estimator.js";
@@ -72,10 +74,14 @@ export {
 
 export {
   buildJudgeRequest,
+  buildSemanticRequestBody,
   buildTemplateBindings,
   questionBindingFor,
   backendRefOf,
+  semanticStageDeadline,
   type BuildRequestContext,
+  type SemanticRequestBody,
+  type SemanticRequestBodyInput,
   type SemanticQuestionOptions,
 } from "./judge-binding.js";
 

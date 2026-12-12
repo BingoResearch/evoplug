@@ -74,6 +74,7 @@
         "status.get",
         "cli.execute",
         "host.attach.execute",
+        "host.attach.probe_control",
         "maintenance.gc",
         "config.space.capture",
         "config.space.read_fields",
@@ -84,7 +85,8 @@
         "config.trial.request_rollback",
         "config.trial.close",
         "config.trial.reconcile",
-        "config.promotion.collect"
+        "config.promotion.collect",
+        "jev.provision.execute"
       ]
     }
   }

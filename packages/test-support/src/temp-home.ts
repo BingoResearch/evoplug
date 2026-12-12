@@ -8,12 +8,22 @@
  *
  * Cleanup is explicit and idempotent. Nothing in this module mutates
  * `process.env`; callers pass `home.environment` to child processes instead,
- * so parallel test files cannot race on global environment state.
+ * so parallel test files cannot race on global environment state. The helper
+ * reads `EVOPLUG_TEST_TMP_ROOT` only to redirect an explicit `/tmp` parent
+ * into a sandbox-approved short root.
  */
 
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 
 import { isHash, type Hash, type JsonValue } from "@evoplug/core";
 
@@ -76,6 +86,43 @@ function assertSafeJournalId(journalId: string): void {
 }
 
 /**
+ * `sun_path` bytes available to a Unix socket path, including the NUL.
+ * Mirrors `socketPathLimit()` in `@evoplug/ipc`; duplicate to avoid a package
+ * dependency from test-support onto the IPC stack.
+ */
+function socketPathLimit(): number {
+  return process.platform === "darwin" ? 104 : 108;
+}
+
+/**
+ * Redirects an explicit `/tmp` parent to `EVOPLUG_TEST_TMP_ROOT`.
+ *
+ * Sandboxes that only allow Unix sockets under one directory cannot bind the
+ * `runtime/kernel.sock` of a home created directly in `/tmp`. The override is
+ * scoped to callers that asked for `/tmp`; the default `tmpdir()` path and any
+ * other explicit parent are untouched. The candidate is resolved through
+ * `realpath` before measuring because sandbox rules match resolved paths
+ * (`/tmp` is `/private/tmp` on macOS). A candidate that cannot fit the
+ * worst-case `<root>/<prefix>XXXXXX/home/runtime/kernel.sock` is rejected so
+ * the intentional overlong-path fixtures keep their `/tmp` intent.
+ */
+function resolveTestParent(requested: string, prefix: string): string {
+  if (requested !== "/tmp") return requested;
+  const override = process.env["EVOPLUG_TEST_TMP_ROOT"];
+  if (override === undefined || override.length === 0 || !isAbsolute(override)) return requested;
+  let resolved: string;
+  try {
+    if (!statSync(override).isDirectory()) return requested;
+    resolved = realpathSync(override);
+  } catch {
+    return requested;
+  }
+  const worstCase = join(resolved, `${prefix}XXXXXX`, "home", "runtime", "kernel.sock");
+  if (Buffer.byteLength(worstCase, "utf8") >= socketPathLimit()) return requested;
+  return resolved;
+}
+
+/**
  * Creates an isolated home tree:
  *
  * ```text
@@ -94,8 +141,9 @@ function assertSafeJournalId(journalId: string): void {
  * created by the storage layer under test, not by this helper.
  */
 export function createTempHome(options: TempHomeOptions = {}): TempHome {
-  const parentDir = options.parentDir ?? tmpdir();
+  const requestedParent = options.parentDir ?? tmpdir();
   const prefix = options.prefix ?? "evoplug-test-";
+  const parentDir = resolveTestParent(requestedParent, prefix);
   const root = mkdtempSync(join(parentDir, prefix));
   chmodSync(root, 0o700);
 

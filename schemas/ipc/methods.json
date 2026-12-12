@@ -156,6 +156,10 @@
       "idempotency_key": "required"
     },
     {
+      "method": "host.attach.probe_control",
+      "idempotency_key": "forbidden"
+    },
+    {
       "method": "maintenance.gc",
       "idempotency_key": "required"
     },
@@ -198,6 +202,10 @@
     {
       "method": "config.promotion.collect",
       "idempotency_key": "forbidden"
+    },
+    {
+      "method": "jev.provision.execute",
+      "idempotency_key": "required"
     }
   ]
 }

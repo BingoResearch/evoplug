@@ -12,6 +12,11 @@
  * second probe runtime and never issues a synthetic probe request: the exact
  * issued request is reconstructed by W1's own `call_resolver.resolve()` from
  * the committed call row at `issued_at`.
+ *
+ * Ownership is per committed probe action. Confirmation probes share the
+ * `probe` call kind and the read-only probe mode, so the host's result
+ * observation is not enough to tell them apart; the `host_probe` row written
+ * when the call was issued is the authority.
  */
 
 import { canonicalHash, ok } from "@evoplug/core";
@@ -331,6 +336,14 @@ export function createServiceProfileComposition(
   async function produceProfile(input: HostRuntimeCallCompletion): Promise<void> {
     const row = input.row;
     const session = input.session;
+    // The committed probe row is the authority for the action this call
+    // actually issued. W1's resolver rebuilds a read-only probe request, so it
+    // cannot tell a read-only observation from a confirmation probe that used
+    // the same call kind and mode. Every action other than this composition's
+    // own read-only probe finishes in its own runtime lifecycle without
+    // entering profile reading or diagnostics.
+    const committedAction = readCommittedProbeAction(deps.connection, row.object_ref);
+    if ((committedAction ?? "read_only") !== "read_only") return;
     if (row.issued_at === null) {
       push("service_profile.issue", "E_SERVICE_PROFILE_BLOCKED", "row.issued_at", "required", {
         host_id: session.host_id,
@@ -551,6 +564,24 @@ export function createServiceProfileComposition(
 interface RetainedIssuedProbe {
   readonly base_request: KernelProbeEvidenceRequest;
   readonly profile_binding_key: Hash;
+}
+
+/**
+ * Reads the action committed with the issued probe row. `host_probe` is
+ * kernel-written; the host's result observation is not authority. A missing
+ * row, or an undeclared action on an older record, keeps the HostProbeRequest
+ * default of `read_only`.
+ */
+function readCommittedProbeAction(
+  connection: SqliteConnection,
+  probeId: string
+): string | null {
+  const row = connection
+    .prepare<{ readonly probe_action: string | null }>(
+      `SELECT probe_action FROM host_probe WHERE probe_id = :probe_id LIMIT 1`
+    )
+    .get({ probe_id: probeId });
+  return row?.probe_action ?? null;
 }
 
 type BackendSelection =

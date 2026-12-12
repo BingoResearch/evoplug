@@ -179,8 +179,8 @@ const PAYLOAD_KEYS: Readonly<Record<NormalizedHostEventPayload["kind"], readonly
   "input.received": ["kind", "text_ref", "directive_strength", "parent_native_id"],
   "input.retry": ["kind", "retry_of_native_event_id", "reason_code"],
   "agent.message": ["kind", "text_ref", "phase"],
-  "tool.call": ["kind", "tool_call_id", "parent_tool_call_id", "tool_name", "arguments_ref"],
-  "tool.result": ["kind", "tool_call_id", "status", "text_ref"],
+  "tool.call": ["kind", "tool_call_id", "parent_tool_call_id", "tool_name", "arguments_ref", "cwd"],
+  "tool.result": ["kind", "tool_call_id", "status", "text_ref", "exit_code"],
   "host.boundary": [
     "kind",
     "boundary",
@@ -669,6 +669,7 @@ async function mapPayload(
         tool_call_id: payload.tool_call_id,
         tool_name: payload.tool_name,
         arguments_json: args.value,
+        cwd: payload.cwd ?? null,
         ...(payload.parent_tool_call_id !== undefined ? { parent_tool_call_id: payload.parent_tool_call_id } : {})
       });
     }
@@ -679,7 +680,8 @@ async function mapPayload(
         kind: "tool.result",
         tool_call_id: payload.tool_call_id,
         status: payload.status,
-        content: content.value
+        content: content.value,
+        exit_code: payload.exit_code ?? null
       });
     }
     case "host.boundary": {

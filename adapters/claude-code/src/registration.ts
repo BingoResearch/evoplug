@@ -15,13 +15,15 @@
  * carry the managed-block markers and Claude's managed schema is not a place
  * for a runtime command.
  *
- * Load rules (must be verified against the host, not inferred from file
- * existence): the settings json_merge targets are picked up by the normal
- * settings loader (reload or a new session). An arbitrary directory below
- * `<config>/plugins` is not a marketplace-installed plugin, so the plugin
- * target is loaded for one session with `claude --plugin-dir <root>`; a
- * production install goes through a marketplace. The environment probe uses
- * `--plugin-dir` and also checks the settings merge independently.
+ * Load rules (verified against 2.1.304 and 2.1.325-2.1.330): Claude Code
+ * auto-loads a plugin directory under `<config>/skills/<name>/` when it has
+ * `.claude-plugin/plugin.json`. That origin is reported as `<name>@skills-dir`
+ * and supplies hooks, commands and MCP servers without `--plugin-dir`, an
+ * install record or a marketplace declaration. A directory below
+ * `<config>/plugins` is not scanned, so the plugin target lives under
+ * `skills/evoplug`. The settings json_merge targets are a fallback carrier and
+ * are filtered out whenever the plugin target is selected, so hooks are
+ * uploaded once (appendix L.3).
  */
 
 import {
@@ -92,8 +94,65 @@ function hooksDocument(): string {
  * confirmation is a host-native form the model cannot see or answer. The
  * server shares the runtime bundle and selects its mode with `--mcp-confirm`.
  * `${CLAUDE_PLUGIN_ROOT}` is the host's own plugin-root variable, so the file
- * stays valid when the plugin is installed from a marketplace.
+ * stays valid when the plugin is loaded from any origin.
  */
+function commandDocument(input: {
+  readonly description: string;
+  readonly hint?: string;
+  readonly args: string;
+}): string {
+  const frontmatter = [
+    "---",
+    `description: ${input.description}`,
+    ...(input.hint === undefined ? [] : [`argument-hint: ${input.hint}`]),
+    // The command body becomes model-visible text. `status`, `pending` and
+    // `jev` only read; `ask` records one next-session ask, so the model must
+    // not invoke the command on its own.
+    "disable-model-invocation: true",
+    "allowed-tools: Bash(node *)",
+    "---"
+  ].join("\n");
+  return `${frontmatter}\n\n!\`node "\${CLAUDE_PLUGIN_ROOT}/evoplug.js" --command "${input.args}"\`\n`;
+}
+
+/**
+ * Claude Code plugin commands. Claude namespaces them under the plugin, so
+ * `/evoplug:evoplug` is the entry command and the sibling files cover the
+ * subcommands. The status commands are read-only; `ask` writes the next-session
+ * ask. Jev key entry stays in a terminal.
+ */
+function commandFiles(): readonly HostRegistrationArtifactFile[] {
+  const files: Array<{ name: string; description: string; hint?: string; args: string }> = [
+    {
+      name: "evoplug",
+      description: "EvoPlug 状态：待确认候选、Jev 配置与下一步",
+      hint: "[status|pending|ask <id>|jev]",
+      args: "$ARGUMENTS"
+    },
+    {
+      name: "pending",
+      description: "列出 EvoPlug 待确认的候选",
+      args: "pending"
+    },
+    {
+      name: "ask",
+      description: "安排一个 EvoPlug 候选在下一次会话开始时询问",
+      hint: "<id>",
+      args: "ask $ARGUMENTS"
+    },
+    {
+      name: "jev",
+      description: "显示在终端配置 Jev 的命令",
+      args: "jev"
+    }
+  ];
+  return files.map((file) => Object.freeze({
+    relative_path: `commands/${file.name}.md`,
+    content: commandDocument(file),
+    mode: 420 as const
+  }));
+}
+
 function pluginFiles(): readonly HostRegistrationArtifactFile[] {
   return Object.freeze([
     Object.freeze({
@@ -117,7 +176,8 @@ function pluginFiles(): readonly HostRegistrationArtifactFile[] {
         }
       }, null, 2)}\n`,
       mode: 420 as const
-    })
+    }),
+    ...commandFiles()
   ]);
 }
 
@@ -133,7 +193,7 @@ export const CLAUDE_REGISTRATION_ARTIFACT: HostRegistrationArtifact = Object.fre
       target_id: "claude.hooks.user",
       path_template: "$CLAUDE_CONFIG_DIR/settings.json",
       write_mode: "json_merge",
-      selector: "$CLAUDE_CONFIG_DIR/plugins/evoplug",
+      selector: "$CLAUDE_CONFIG_DIR/skills/evoplug",
       entries: hookEntries(),
       requires_trust: false,
       trust_state: "ready"
@@ -142,7 +202,7 @@ export const CLAUDE_REGISTRATION_ARTIFACT: HostRegistrationArtifact = Object.fre
       target_id: "claude.hooks.project",
       path_template: "$PROJECT/.claude/settings.json",
       write_mode: "json_merge",
-      selector: "$PROJECT/.claude/plugins/evoplug",
+      selector: "$PROJECT/.claude/skills/evoplug",
       entries: hookEntries(),
       requires_trust: true,
       trust_state: "ready"
@@ -151,7 +211,7 @@ export const CLAUDE_REGISTRATION_ARTIFACT: HostRegistrationArtifact = Object.fre
       target_id: "claude.hooks.local",
       path_template: "$PROJECT/.claude/settings.local.json",
       write_mode: "json_merge",
-      selector: "$PROJECT/.claude/plugins/evoplug",
+      selector: "$PROJECT/.claude/skills/evoplug",
       entries: hookEntries(),
       requires_trust: true,
       trust_state: "ready"
@@ -166,7 +226,7 @@ export const CLAUDE_REGISTRATION_ARTIFACT: HostRegistrationArtifact = Object.fre
     }),
     Object.freeze({
       target_id: "claude.plugin.user",
-      path_template: "$CLAUDE_CONFIG_DIR/plugins/evoplug",
+      path_template: "$CLAUDE_CONFIG_DIR/skills/evoplug",
       write_mode: "artifact_dir",
       files: pluginFiles(),
       requires_trust: false,
@@ -174,7 +234,7 @@ export const CLAUDE_REGISTRATION_ARTIFACT: HostRegistrationArtifact = Object.fre
     }),
     Object.freeze({
       target_id: "claude.plugin.local_marketplace",
-      path_template: "$PROJECT/.claude/plugins/evoplug",
+      path_template: "$PROJECT/.claude/skills/evoplug",
       write_mode: "artifact_dir",
       files: pluginFiles(),
       requires_trust: true,

@@ -11,6 +11,7 @@ export * from "./types.js";
 export * from "./errors.js";
 export * from "./ports.js";
 export * from "./hashes.js";
+export * from "./acceptance_slots.js";
 export * from "./issue_lifecycle.js";
 export * from "./issue_repository.js";
 export * from "./plan_repository.js";

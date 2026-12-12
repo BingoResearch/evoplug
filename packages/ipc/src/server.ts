@@ -104,6 +104,14 @@ interface IpcServerOptions {
   readonly hello_timeout_ms?: number;
   readonly min_work_ms?: number;
   readonly boot_id?: string;
+  /**
+   * Identity timestamp shared with the writer lock record. When the owner
+   * already holds the single-writer lock, the endpoint descriptor must carry
+   * that exact `started_at`; otherwise `serve stop` and `uninstall` see two
+   * different timestamps for the same process and fail closed. Omitting it
+   * preserves the historical listen-time stamp.
+   */
+  readonly started_at?: number;
   readonly connection_log?: IpcConnectionLogSink;
   readonly now_epoch?: () => number;
   readonly now_mono?: () => number;
@@ -117,6 +125,27 @@ export class IpcServerStartError extends Error {
     this.name = "IpcServerStartError";
     this.reason = reason;
   }
+}
+
+/** `sun_path` bytes available to a Unix socket path (includes the NUL). */
+export function socketPathLimit(): number {
+  return process.platform === "darwin" ? 104 : 108;
+}
+
+/** True when `socketPath` fits the platform Unix socket limit. */
+export function socketPathFits(socketPath: string): boolean {
+  return Buffer.byteLength(socketPath, "utf8") < socketPathLimit();
+}
+
+/**
+ * Fails before `bind` when the path cannot fit; macOS reports an overlong
+ * `sun_path` as a bare EINVAL, which is indistinguishable from a live conflict.
+ */
+function assertSocketPathLength(socketPath: string): void {
+  const bytes = Buffer.byteLength(socketPath, "utf8");
+  const limit = socketPathLimit();
+  if (bytes < limit) return;
+  throw new IpcServerStartError(`socket_path_too_long:${String(bytes)}/${String(limit)}`);
 }
 
 interface ConnectionState {
@@ -143,6 +172,8 @@ export class IpcServer {
   private readonly maxInflightTotal: number;
   private readonly helloTimeoutMs: number;
   private readonly bootId: string;
+  /** `null` means "stamp the descriptor with the read clock at listen time". */
+  private readonly startedAt: number | null;
   private readonly connectionLog: IpcConnectionLogSink | null;
   private readonly nowEpoch: () => number;
   private readonly nowMono: () => number;
@@ -173,6 +204,7 @@ export class IpcServer {
     this.bootId = options.boot_id ?? newId("ipc");
     this.connectionLog = options.connection_log ?? null;
     this.nowEpoch = options.now_epoch ?? ((): number => Date.now());
+    this.startedAt = options.started_at ?? null;
     this.nowMono = options.now_mono ?? ((): number => performance.now());
     this.dispatcher = new IpcDispatcher({
       handlers: options.handlers,
@@ -253,6 +285,7 @@ export class IpcServer {
   }
 
   private async listen(): Promise<void> {
+    assertSocketPathLength(this.paths.socket_path);
     const directory = await ensureRuntimeDir(this.paths.runtime_dir);
     if (!directory.ok) {
       throw new IpcServerStartError(`runtime_dir:${directory.reason}`);
@@ -303,7 +336,9 @@ export class IpcServer {
       token_path: this.paths.token_path,
       boot_id: this.bootId,
       pid: process.pid,
-      started_at: this.nowEpoch(),
+      // Callers that do not hold the writer lock keep the historical
+      // listen-time stamp; the read happens here, not in the constructor.
+      started_at: this.startedAt ?? this.nowEpoch(),
     };
     const written = await writeEndpointDescriptor(this.paths.endpoint_path, endpoint);
     if (!written.ok) {

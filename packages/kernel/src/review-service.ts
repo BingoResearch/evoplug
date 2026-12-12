@@ -74,6 +74,7 @@ import { computeConfigVersion } from "./config.js";
 import type { EvoplugConfig } from "./config.js";
 import { homeLayout } from "./home.js";
 import type { HomeLayout } from "./home.js";
+import { CONTENT_RULES_VERSION } from "./generation/content-rules/2.js";
 import { createReviewExperiencePorts } from "./review-experience-ports.js";
 import { createReviewEgressPorts } from "./review-egress.js";
 import {
@@ -3343,7 +3344,7 @@ export function buildGeneratorInputValue(input: {
     snapshot_id: snapshot.snapshot_id,
     snapshot_hash: snapshot.snapshot_hash,
     protocol_version: "rsi.generator_protocol/1",
-    instructions_version: "content-rules/1",
+    instructions_version: CONTENT_RULES_VERSION,
     output_schema_version: "rsi.generator_output/1",
     budget: {
       input_tokens_estimated: input.quota.input_tokens_estimated,

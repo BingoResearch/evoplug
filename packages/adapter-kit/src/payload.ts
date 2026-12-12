@@ -126,6 +126,51 @@ export function objectMember(record: JsonRecord | null, keys: readonly string[])
   return null;
 }
 
+/**
+ * Host-reported tool working directory. The direct member wins; OpenHands-style
+ * payloads nest it under the action or tool input.
+ */
+export function toolCwdMember(record: JsonRecord | null): string | null {
+  const direct = stringMember(record, [
+    "cwd",
+    "working_directory",
+    "workingDirectory",
+    "workdir",
+    "workspace_root"
+  ]);
+  if (direct !== null) {
+    return direct;
+  }
+  for (const key of ["action", "tool_input", "toolInput"]) {
+    const nested = objectMember(record, [key]);
+    const value = stringMember(nested, ["cwd", "working_directory", "workdir"]);
+    if (value !== null) {
+      return value;
+    }
+  }
+  return null;
+}
+
+/**
+ * Host-reported raw process exit code. Only an explicit integer field counts;
+ * nothing is derived from `status`. Some hosts nest it under the result,
+ * metadata or observation object.
+ */
+export function toolExitCodeMember(record: JsonRecord | null): number | null {
+  const direct = safeIntegerMember(record, ["exit_code", "exitCode"]);
+  if (direct !== null) {
+    return direct;
+  }
+  for (const key of ["tool_response", "toolResponse", "result", "metadata", "observation"]) {
+    const nested = objectMember(record, [key]);
+    const value = safeIntegerMember(nested, ["exit_code", "exitCode"]);
+    if (value !== null) {
+      return value;
+    }
+  }
+  return null;
+}
+
 interface MemberSpan {
   readonly start: number;
   readonly end: number;

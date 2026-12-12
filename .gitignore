@@ -25,9 +25,11 @@ tools/*/test/
 vitest.config.ts
 migrations/**/*.sql.frozen
 
-# 内部脚本，只保留构建所需的工具链脚本
+# 内部脚本，只保留构建与发布工具直接依赖的公共模块
 scripts/*
 !scripts/with-toolchain.sh
+!scripts/release-evaluator.mjs
+!scripts/source-snapshot.mjs
 
 # 论文、设计与研究材料
 paper/
@@ -41,3 +43,6 @@ HANDOFF-*.md
 todolist.md
 add_task.md
 /2026-09-30
+
+# 本地知识图谱与工具元数据
+.understand-anything/

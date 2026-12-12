@@ -20,7 +20,11 @@ import type {
   UnverifiedConstraint,
   RequirementScope,
 } from "../domain/requirements.js";
-import type { VerifierRegistryView } from "../domain/facts.js";
+import type {
+  FactListQuery,
+  StateFactView,
+  VerifierRegistryView,
+} from "../domain/facts.js";
 import type { LedgerPorts } from "../ports.js";
 import type {
   FactVerificationStateRow,
@@ -57,6 +61,62 @@ function bindingMatchesText(bindingJson: string, binding: VersionBinding): boole
   );
 }
 
+function selectedFactRows(
+  rows: readonly import("../rows.js").StateFactStateRow[],
+  query: FactListQuery | null,
+): readonly import("../rows.js").StateFactStateRow[] {
+  if (query === null) return rows;
+  return rows.filter((row) => {
+    if (query.fact_ids !== undefined && !query.fact_ids.includes(row.fact_id)) return false;
+    if (query.kinds !== undefined && !query.kinds.includes(row.kind)) return false;
+    return true;
+  });
+}
+
+/**
+ * Shared fact hydration for `readLedger` and the strict `readFacts` reader.
+ *
+ * Legacy `readLedger` keeps skipping malformed fact/verifier rows. The strict
+ * reader must not: a selected fact or one of its verification rows that cannot
+ * hydrate would otherwise downgrade a verified fact to observed/unknown.
+ */
+function hydrateFacts(
+  factRows: readonly import("../rows.js").StateFactStateRow[],
+  verificationRows: readonly FactVerificationStateRow[],
+  binding: VersionBinding,
+  query: FactListQuery | null,
+  strict: boolean,
+): Result<readonly StateFactView[], ErrorEnvelope> {
+  const selected = selectedFactRows(factRows, query);
+  const facts: StateFactView[] = [];
+  for (const row of selected) {
+    const verifiers: VerifierRegistryView[] = [];
+    for (const verification of verificationRows) {
+      if (verification.fact_id !== row.fact_id) continue;
+      const view = registryViewFromRow(verification, binding);
+      if (view === null) {
+        if (strict) return asofUnavailable();
+        continue;
+      }
+      verifiers.push(view);
+    }
+    const view = buildStateFactView(row, verifiers);
+    if (view === null) {
+      if (strict) return asofUnavailable();
+      continue;
+    }
+    if (
+      query?.truth_states !== undefined &&
+      !query.truth_states.includes(view.truth_state)
+    ) {
+      continue;
+    }
+    facts.push(view);
+  }
+  facts.sort((a, b) => compareUtf8(a.fact_id, b.fact_id));
+  return ledgerOk(facts);
+}
+
 /**
  * Read side for `readLedger` and `readEvidenceLedger`. Every method reads one
  * committed snapshot and never creates, repairs or refreshes rows.
@@ -66,6 +126,36 @@ export class LedgerReadService {
 
   constructor(ports: LedgerPorts) {
     this.#ports = ports;
+  }
+
+  /**
+   * Narrow strict fact read over the same projection as `readLedger`.
+   * Storage errors are preserved; malformed selected fact/verifier hydration
+   * fails closed instead of dropping the row.
+   */
+  async readFacts(
+    query: FactListQuery,
+  ): Promise<Result<readonly StateFactView[], ErrorEnvelope>> {
+    const bindingResult = validateVersionBinding(query.binding);
+    if (!bindingResult.ok) return bindingResult;
+    const q = {
+      task_id: query.binding.task_id,
+      branch_id: query.binding.branch_id,
+      watermark: query.binding.watermark,
+    };
+    const [factRows, verificationRows] = await Promise.all([
+      this.#ports.projection.listFactRows(q),
+      this.#ports.projection.listFactVerificationRows(q),
+    ]);
+    if (!factRows.ok) return factRows;
+    if (!verificationRows.ok) return verificationRows;
+    return hydrateFacts(
+      factRows.value,
+      verificationRows.value,
+      query.binding,
+      query,
+      true,
+    );
   }
 
   async readEvidenceLedger(input: {
@@ -242,16 +332,15 @@ export class LedgerReadService {
         source_refs: row.source_refs,
       }));
 
-    const facts = [];
-    for (const row of factRows.value) {
-      const verifiers = verificationRows.value
-        .filter((verification) => verification.fact_id === row.fact_id)
-        .map((verification) => registryViewFromRow(verification, binding))
-        .filter((view): view is VerifierRegistryView => view !== null);
-      const view = buildStateFactView(row, verifiers);
-      if (view !== null) facts.push(view);
-    }
-    facts.sort((a, b) => compareUtf8(a.fact_id, b.fact_id));
+    const hydratedFacts = hydrateFacts(
+      factRows.value,
+      verificationRows.value,
+      binding,
+      null,
+      false,
+    );
+    if (!hydratedFacts.ok) return hydratedFacts;
+    const facts = [...hydratedFacts.value];
 
     const feedback: FeedbackRecord[] = [];
     for (const row of feedbackRows.value) {

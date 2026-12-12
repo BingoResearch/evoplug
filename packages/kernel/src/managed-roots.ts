@@ -102,17 +102,16 @@ const OMP_SKILL: ManagedRootDeclaration = {
 };
 
 /**
- * Appendix K.1, measured on Claude Code 2.1.326: the user-level
- * `$CLAUDE_CONFIG_DIR/skills` directory is not advertised in print mode or in
- * an attached session. A plugin's `skills/<name>/SKILL.md` is advertised
- * whenever the plugin is loaded (`claude --plugin-dir <root>` in the closure,
- * a marketplace install in production), and attach already writes that plugin
- * below the host config directory. Writing evoplug's skill there keeps the
- * native loading path and the managed root identical.
+ * Appendix K.1, measured on Claude Code 2.1.304-2.1.330: a plugin directory
+ * below `$CLAUDE_CONFIG_DIR/skills` auto-loads as `<name>@skills-dir` without
+ * `--plugin-dir`, an install record or a marketplace declaration. A plugin's
+ * `skills/<name>/SKILL.md` is advertised whenever the plugin is loaded, and
+ * attach writes that plugin below the host config directory. Writing evoplug's
+ * skill there keeps the native loading path and the managed root identical.
  */
 const CLAUDE_SKILL: ManagedRootDeclaration = {
   kind: "skill",
-  relative_path: "plugins/evoplug/skills",
+  relative_path: "skills/evoplug/skills",
   write_mode: "whole_file",
   target_prefix: "",
   base: "host_home"
@@ -840,18 +839,40 @@ export function pendingManagedRootsForHost(
     .map((row) => String(row["root_id"]));
 }
 
-/** Detach revokes the host's roots; files already written are left in place. */
+/** Detach revokes one host/config-space's roots; files already written are left in place. */
 export function revokeManagedRootsForHost(
   connection: SqliteConnection,
   host_id: string,
+  config_space: string,
   now: number
 ): number {
   const result = connection
-    .prepare("UPDATE managed_root SET state = 'revoked', updated_at = :now WHERE host_id = :host_id")
-    .run({ host_id, now });
+    .prepare(
+      "UPDATE managed_root SET state = 'revoked', updated_at = :now WHERE host_id = :host_id AND config_space = :config_space"
+    )
+    .run({ host_id, config_space, now });
   connection
-    .prepare("DELETE FROM root_registration WHERE root_id IN (SELECT root_id FROM managed_root WHERE host_id = :host_id)")
-    .run({ host_id });
+    .prepare(
+      // Managed writes keep their root_registration row as the FK anchor for
+      // write_intent/write_result (and config_write_intent for config writes).
+      // Deleting a referenced row aborts detach with a FOREIGN KEY failure, so
+      // only roots without write history are removed; re-attach updates a
+      // surviving registration in place.
+      `DELETE FROM root_registration
+        WHERE root_id IN (
+          SELECT root_id FROM managed_root WHERE host_id = :host_id AND config_space = :config_space
+        )
+          AND NOT EXISTS (
+            SELECT 1 FROM write_intent w WHERE w.root_id = root_registration.root_id
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM write_result w WHERE w.root_id = root_registration.root_id
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM config_write_intent c WHERE c.root_id = root_registration.root_id
+          )`
+    )
+    .run({ host_id, config_space });
   return result.changes;
 }
 

@@ -16,6 +16,13 @@ import type { McpConfirmHostSpec } from "@evoplug/host-runtime";
 
 export const CLAUDE_MCP_CONFIRM_FLAG = "--mcp-confirm";
 
+/**
+ * Read-only `/evoplug` command mode. The plugin's `commands/*.md` files run
+ * this bundle through their `!` injection; the content is host-local and never
+ * carries a Jev key (key provisioning is terminal-only for this host).
+ */
+export const CLAUDE_COMMAND_FLAG = "--command";
+
 export const CLAUDE_CONFIRM_SPEC: McpConfirmHostSpec = Object.freeze({
   host_id: "claude-code",
   server_name: "evoplug_confirm",

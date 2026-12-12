@@ -22,20 +22,22 @@ import {
   openConfiguredConnection
 } from "@evoplug/storage";
 import type { JournalCommitter, SqliteConnection } from "@evoplug/storage";
-import type { Clock, ErrorEnvelope, Hash, HostEventBinding, Result } from "@evoplug/core";
-import { err, makeErrorEnvelope, newId, ok, systemClock, toJsonValue } from "@evoplug/core";
+import type { Clock, ErrorEnvelope, Hash, HostEventBinding, Id, Result } from "@evoplug/core";
+import { err, isId, makeErrorEnvelope, newId, ok, systemClock, toJsonValue } from "@evoplug/core";
 import {
   createOriginProofPort,
   deriveIdentityQuality,
   finalizeHostEventBinding,
-  selectSourceSeq
+  selectSourceSeq,
+  validateCapabilityBinding
 } from "@evoplug/core/host";
 import type {
+  CapabilityBinding,
   NormalizedHostEventDraft,
   ReviewSchedulerPort,
   StateRowLiveCommitPort
 } from "@evoplug/core/host";
-import { IpcServer, IpcServerStartError } from "@evoplug/ipc";
+import { HOST_ATTACH_PROBE_CONTROL, IpcServer, IpcServerStartError } from "@evoplug/ipc";
 import type {
   ConfiguredFeatureFlag,
   GenerationBlobPorts,
@@ -56,6 +58,8 @@ import type {
   SemanticBackendPort
 } from "@evoplug/kernel";
 import { drainWithTimeout } from "@evoplug/kernel";
+import { createSourceUploadPreparation, type HostRuntimeSessionRow, type SourceUploadPreparation } from "@evoplug/kernel";
+import { jevEndpointHost, readPersistedJevProfile } from "@evoplug/kernel";
 import { IDLE_RECOVERY_STATUS } from "@evoplug/kernel";
 import type {
   JevTransportCompositionBlockedReason,
@@ -70,15 +74,17 @@ import {
   latestHookNativeSession,
   sessionNeedsFlush
 } from "@evoplug/kernel";
-import type { IpcHandler } from "@evoplug/ipc";
-import { acquireWriterLock, committedEvent,composeKernelHandlers, createKernelReviewServices, createPersistedReviewJudgeComposition, createKernelServices, createDefaultOnlineRunner, createDefaultProgressPipeline, createProgressBoundaryProducer, assertExperienceProjectionCreationEvents, createHostStateRowAppendAdapter, createDefaultQpComposer, createDefaultEvidenceComposition, createFndDispatchAuditAppend, createProductionEvidenceSupplement, createDeliveryEpochInvalidator, createDeliveryTransitionWriter, createInputEpochExpiryHook, createEvidenceBindingReadPort, composeDefaultJevTransport, guardInjectedJevTransport, createOnlinePipeline, createOutboxWorker, createPostCommitHook, createReviewWorkerLoop, createDurableReviewWorkerDeliveryPort, createBlobBackedGenerationPorts, createRootRegistry, createRootResolver, createRuntimeDeliveryBridge, createRuntimeCallResolverRouter, createRuntimeHumanAttestation, createUploadCommittedHumanAttestation, createHostSessionBridge, type RuntimeHumanAttestation, type UploadCommittedHumanAttestation, type HostRuntimeUploadDiagnostic, createNativeCaptureObservationSource, createWriteApplyRollbackExecutor, createSourceRefPort, proofGatedMethods, UNAVAILABLE_DOMAIN_METHODS, createSqliteGcPort, createSqliteIdempotencyStore, createSqliteStatusPort, createJournalIdempotencyJournal, discoverMigrationsLocation, homeLayout, internalError, kernelError, openKernelDatabase, readConfigFile, readHostCapabilityStatus, resolveFeatureConfig, resolveDispatchMode, resolveFeatures, isFeatureFlag, resolveJudgeDispatch, createConfigHandlers, featureDisabledError, recoverKernelJournals, sweepHostRuntime, verifyHomeCompatibility, type EvoplugConfig, type KernelDatabase, type KernelReviewServices, type NormalizedTriggerContext, type ReviewWorkerLoop, type ReviewWorkerLoopOptions, type ReviewServiceOptions, type RuntimeFacts, type WriterLock } from "@evoplug/kernel";
+import type { IpcHandler, IpcResult } from "@evoplug/ipc";
+
+
+import { acquireWriterLock, committedEvent,composeKernelHandlers, createKernelReviewServices, createPersistedReviewJudgeComposition, createKernelServices, createDefaultOnlineRunner, createDefaultProgressPipeline, createProgressBoundaryProducer, assertExperienceProjectionCreationEvents, createHostStateRowAppendAdapter, createDefaultQpComposer, createDefaultEvidenceComposition, createFndDispatchAuditAppend, createProductionEvidenceSupplement, createDeliveryEpochInvalidator, createDeliveryTransitionWriter, createInputEpochExpiryHook, createEvidenceBindingReadPort, composeDefaultJevTransport, guardInjectedJevTransport, createOnlinePipeline, createOutboxWorker, createPostCommitHook, createReviewWorkerLoop, createDurableReviewWorkerDeliveryPort, createBlobBackedGenerationPorts, createRootRegistry, createRootResolver, createRuntimeDeliveryBridge, createRuntimeCallResolverRouter, createRuntimeHumanAttestation, createUploadCommittedHumanAttestation, createHostSessionBridge, type RuntimeHumanAttestation, type UploadCommittedHumanAttestation, type HostRuntimeUploadDiagnostic, type SourceRecordHandle, createNativeCaptureObservationSource, createWriteApplyRollbackExecutor, createSourceRefPort, proofGatedMethods, UNAVAILABLE_DOMAIN_METHODS, createSqliteGcPort, createSqliteIdempotencyStore, createSqliteStatusPort, createJournalIdempotencyJournal, discoverMigrationsLocation, homeLayout, fieldError, internalError, kernelError, openKernelDatabase, readConfigFile, readHostCapabilityStatus, resolveFeatureConfig, resolveDispatchMode, resolveFeatures, isFeatureFlag, resolveJudgeDispatch, createConfigHandlers, featureDisabledError, recoverKernelJournals, sweepHostRuntime, verifyHomeCompatibility, PRODUCT_DEFAULT_FEATURE_FLAGS, createDefaultPromptReminderRenderer, type EvoplugConfig, type KernelDatabase, type KernelReviewServices, type NormalizedTriggerContext, type ReviewWorkerLoop, type ReviewWorkerLoopOptions, type ReviewServiceOptions, type RuntimeFacts, type WriterLock } from "@evoplug/kernel";
 import { createHostRuntimeAdapterResolver, createPackagedGenerationRegistry, createPackagedProbeObservationRegistry, createProbeBindingDeclarationPort } from "./host-registry.js";
 import { createNativeReviewGeneration, type NativeReviewGenerationOptions } from "./review-generation.js";
 import { verifiedGenerationBindings } from "./generation-probe.js";
 import { createPersistedFeedbackIntentModel } from "./feedback-intent-model.js";
 import { createServiceProfileComposition, type ServiceProfileComposition } from "./service-profile-composition.js";
 import { createPersistedConfigComposition, type PersistedConfigCompositionOptions } from "./config-persisted-composition.js";
-import { executeCliCommand, executeHostAttach, type CliExecuteJournal } from "./cli-execute.js";
+import { executeCliCommand, executeHostAttach, executeJevProvision, type CliExecuteJournal, type JevProvisionExecuteParams } from "./cli-execute.js";
 import type { ConfigComposition } from "./config-composition.js";
 import { resolvePersistedHostModel } from "./config-model-selection.js";
 import { configError, type ConfigError } from "@evoplug/core/config";
@@ -131,7 +137,8 @@ type ReviewGenerationBootstrapStatus =
       readonly reason:
         | "host_generation_port_unavailable"
         | "credential_ref_unavailable"
-        | "generation_runner_unavailable";
+        | "generation_runner_unavailable"
+        | "binding_host_mismatch";
       readonly detail: string;
     };
 
@@ -156,6 +163,80 @@ type JevTransportBootstrapStatus =
       readonly detail: string;
       readonly error: ErrorEnvelope | null;
     };
+
+export interface KernelIdleStatus {
+  /** True only when nothing can make progress without a new external event. */
+  readonly idle: boolean;
+  readonly active_connections: number;
+  readonly queued_jobs: number;
+  readonly leases: number;
+  readonly pending_outbox: number;
+  readonly pending_calls: number;
+  readonly pending_recovery: number;
+}
+
+function resolveHumanInteractionCapability(
+  connection: import("@evoplug/storage").SqliteConnection,
+  session: HostRuntimeSessionRow
+): Promise<Result<{ readonly binding: CapabilityBinding; readonly capability_id: Id<"cap"> } | null, ErrorEnvelope>> {
+  let rows: Array<Record<string, unknown>>;
+  try {
+    rows = connection
+      .prepare<Record<string, unknown>>(
+        `SELECT capability_id, binding_json, status, evidence_stage
+           FROM capability_record
+          WHERE name = 'human_interaction_attested'
+          ORDER BY checked_at DESC, capability_id DESC`
+      )
+      .all();
+  } catch {
+    return Promise.resolve(err(makeErrorEnvelope({
+      code: "E_IO",
+      category: "storage",
+      message_key: "error.io.failed",
+      stage: "source_upload_preparation",
+      details: { kind: "field", path: "capability_record", rule: "read_failed" }
+    })));
+  }
+  for (const row of rows) {
+    const capabilityId = row["capability_id"];
+    const bindingJson = row["binding_json"];
+    const status = row["status"];
+    const stage = row["evidence_stage"];
+    if (
+      typeof capabilityId !== "string" ||
+      !isId(capabilityId, "cap") ||
+      typeof bindingJson !== "string" ||
+      status !== "verified" ||
+      stage !== "roundtrip"
+    ) {
+      continue;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(bindingJson);
+    } catch {
+      continue;
+    }
+    const validated = validateCapabilityBinding(parsed, {
+      capabilityName: "human_interaction_attested"
+    });
+    if (!validated.ok) continue;
+    const binding = validated.value;
+    if (
+      binding.host_id !== session.host_id ||
+      binding.mode !== session.mode ||
+      binding.config_space !== session.config_space ||
+      binding.adapter_version !== session.adapter_version ||
+      binding.source_pin.host_version !== session.host_version ||
+      (binding.subject !== "host_contract" && binding.subject !== "product_adapter")
+    ) {
+      continue;
+    }
+    return Promise.resolve(ok({ binding, capability_id: capabilityId }));
+  }
+  return Promise.resolve(ok(null));
+}
 
 export interface RunningKernel {
   readonly ok: true;
@@ -190,6 +271,12 @@ export interface RunningKernel {
    */
   readonly feedback_recovery_worker: FeedbackRecoveryWorkerPort | null;
   /**
+   * Narrow process-internal source write entry. It delegates to the same
+   * feedback intake queue, so hook, explicit calls and recovery share dedupe.
+   * `null` when the feedback feature or default service composition is off.
+   */
+  readonly source_record: SourceRecordHandle | null;
+  /**
    * Persisted host capability states at startup, straight from
    * `capability_record`. The confirmation summary must report the actual
    * `human_interaction_attested` status, not the presence of a dialog channel.
@@ -213,12 +300,16 @@ export interface RunningKernel {
    * leaves Jev dispatch fail-closed with the concrete missing input.
    */
   readonly jev_transport: JevTransportBootstrapStatus;
+  /** Snapshot used by `serve --idle-exit-ms`; never starts new work itself. */
+  idle_status(): KernelIdleStatus;
   shutdown(): Promise<void>;
 }
 
 type KernelStart = RunningKernel | KernelStartupFailure;
 
-export const DEFAULT_FEATURE_FLAGS: readonly ConfiguredFeatureFlag[] = [];
+/** Resolved when both the caller and `config.features` omit a flag list. */
+export const DEFAULT_FEATURE_FLAGS: readonly ConfiguredFeatureFlag[] =
+  PRODUCT_DEFAULT_FEATURE_FLAGS;
 
 export interface KernelBootstrapOptions {
   readonly home: string;
@@ -903,6 +994,56 @@ function selectPersistedGeneration(
   return only === undefined ? undefined : { binding_key: only.binding_key };
 }
 
+/**
+ * True when the usable persisted `generation.service_profile` binding names a
+ * host that differs from the backend's declared host. Status must not report
+ * generation ready merely because the backend id is declared.
+ *
+ * `configured` is the value persisted in `review_backend.backend_id`, which is
+ * a host id (`configure generation --host <host>`). Callers that pass a
+ * declared backend id are also accepted, so the check works for both spellings.
+ *
+ * The comparison mirrors `selectPersistedGeneration`: only a fresh verified
+ * binding can make generation ready. When no such binding exists, the reason
+ * for a blocked status is the missing binding, not a host mismatch.
+ */
+export function generationBindingHostMismatch(
+  connection: KernelDatabase["connection"],
+  configured: string,
+  now: number = Date.now(),
+  selectedBindingKey?: string
+): boolean {
+  const entries = createPackagedGenerationRegistry().list?.() ?? [];
+  const spec =
+    entries.find((entry) => entry.spec.backend_id === configured)?.spec ??
+    entries.find((entry) => entry.spec.host_id === configured)?.spec;
+  if (spec === undefined) return false;
+  if (selectedBindingKey !== undefined) {
+    try {
+      const row = connection.prepare(
+        "SELECT binding_json FROM capability_record WHERE binding_key = :key AND name = 'generation.service_profile'"
+      ).get({ key: selectedBindingKey });
+      if (row !== undefined) {
+        const parsed = JSON.parse(String(row["binding_json"])) as { host_id?: unknown; backend_id?: unknown };
+        if (typeof parsed.host_id === "string" && parsed.host_id !== spec.host_id) {
+          return true;
+        }
+      }
+    } catch {
+      // Fall through to verified bindings check.
+    }
+  }
+  let candidates: ReturnType<typeof verifiedGenerationBindings>;
+  try {
+    candidates = verifiedGenerationBindings(connection, { now });
+  } catch {
+    return false;
+  }
+  const forBackend = candidates.filter((candidate) => candidate.backend_id === spec.backend_id);
+  if (forBackend.length === 0) return false;
+  return !forBackend.some((candidate) => candidate.binding.host_id === spec.host_id);
+}
+
 export async function bootstrapKernel(options: KernelBootstrapOptions): Promise<KernelStart> {
   const now = options.now ?? ((): number => Date.now());
   const clock = options.clock ?? systemClock;
@@ -1100,7 +1241,9 @@ export async function bootstrapKernel(options: KernelBootstrapOptions): Promise<
       ? createRuntimeDeliveryBridge({
           connection: db.connection,
           blob_store: blobStore,
-          now
+          now,
+          prompt_reminder: features.prompt_reminder,
+          prompt_reminder_renderer: createDefaultPromptReminderRenderer()
         })
       : null;
 
@@ -1131,6 +1274,10 @@ export async function bootstrapKernel(options: KernelBootstrapOptions): Promise<
     blob_store: blobStore,
     now
   });
+  const configuredGenerationModel =
+    config.value.review_backend.enabled ? config.value.review_backend.model : undefined;
+  const configuredGenerationBackend =
+    config.value.review_backend.enabled ? config.value.review_backend.backend_id : null;
   const serviceProfile = options.services !== undefined || featureStateRows === null
     ? null
     : createServiceProfileComposition({
@@ -1140,6 +1287,29 @@ export async function bootstrapKernel(options: KernelBootstrapOptions): Promise<
         state_rows: featureStateRows,
         registry: {
           generation: options.native_review_generation?.backends ?? createPackagedGenerationRegistry(),
+          // A host whose metadata command lists several models (Pi's
+          // `--list-models`, OpenCode's `models`) cannot select one by itself.
+          // Forward the model the operator bound in `configure generation`
+          // instead of blocking every profile production with
+          // `metadata.model select_required`.
+          ...(configuredGenerationModel !== undefined && configuredGenerationBackend !== null
+            ? {
+                model_for: (
+                  entry: {
+                    readonly spec?: {
+                      readonly backend_id?: string;
+                      readonly host_id?: string;
+                    };
+                  },
+                  host_id: string
+                ): string | undefined =>
+                  host_id === configuredGenerationBackend ||
+                  entry.spec?.backend_id === configuredGenerationBackend ||
+                  entry.spec?.host_id === configuredGenerationBackend
+                    ? configuredGenerationModel
+                    : undefined
+              }
+            : {}),
           probe: {
             binding: createProbeBindingDeclarationPort(db.connection),
             observation: options.runtime_probe_observations ?? createNativeCaptureObservationSource({
@@ -1184,6 +1354,14 @@ export async function bootstrapKernel(options: KernelBootstrapOptions): Promise<
     await stopProbe();
   };
   const stopAttestationAndProbe = stopProducers;
+  const sourceUploadPreparation: SourceUploadPreparation | null = humanAttestation === null
+    ? null
+    : createSourceUploadPreparation({
+        issue: (input) => humanAttestation.issue(input),
+        resolve_capability: ({ session }) =>
+          resolveHumanInteractionCapability(db.connection, session),
+        now
+      });
   const humanUpload = humanAttestation === null ? null : createUploadCommittedHumanAttestation({
     connection: db.connection,
     issue: (input) => humanAttestation.issue(input),
@@ -1321,6 +1499,16 @@ export async function bootstrapKernel(options: KernelBootstrapOptions): Promise<
             createHostRuntimeAdapterResolver()
           ),
           root_registry: rootRegistry,
+          ...(options.approved_roots === undefined
+            ? {}
+            : { approved_roots: options.approved_roots }),
+          prompt_reminder: features.prompt_reminder,
+          // The StateFact producer is an internal ledger capability that
+          // feeds the same local feedback/review signal surface.
+          fact_producer: features.feedback_ledger,
+          ...(sourceUploadPreparation === null
+            ? {}
+            : { source_upload_preparation: () => sourceUploadPreparation }),
           ...(originProof === undefined ? {} : { proof: originProof }),
           ...(features.feedback_ledger ? {
             feedback_intake: {
@@ -1417,6 +1605,13 @@ export async function bootstrapKernel(options: KernelBootstrapOptions): Promise<
   if (feedbackRecoveryWorker !== null) {
     recoveryStatusProvider = () => feedbackRecoveryWorker.status();
   }
+  const sourceIntake = defaultServices?.runtime.feedback_intake ?? null;
+  const sourceRecord: SourceRecordHandle | null = sourceIntake === null
+    ? null
+    : {
+        process: (eventId) => sourceIntake.process(eventId),
+        drain: () => sourceIntake.drain()
+      };
 
   if (runtimeBridge !== null) {
     const runtimeResult = services["host.runtime.result"];
@@ -1535,6 +1730,62 @@ export async function bootstrapKernel(options: KernelBootstrapOptions): Promise<
       },
       context.params
     );
+    const withTrace = outcome.ok || outcome.error.trace_id !== undefined
+      ? outcome
+      : { ...outcome, error: { ...outcome.error, trace_id: context.request_id } };
+    return withTrace;
+  };
+  // Read-only capability declaration for the caller's opt-out path. It names
+  // code support only; it makes no host, human or provider claim and touches
+  // no environment, credential, database or generation process.
+  (services as unknown as Record<string, unknown>)["host.attach.probe_control"] = async () => {
+    const value: IpcResult["host.attach.probe_control"] = HOST_ATTACH_PROBE_CONTROL;
+    return { ok: true, status: "ok", value };
+  };
+  // `setup jev` while this server holds the writer lock. The request carries
+  // only `credential_ref`, never the key; a stdin key is written by the caller
+  // after this provisioning returns and skips the server's own self-check. The
+  // server provisions through its own connection and re-authorizes the
+  // endpoint for the guarded Jev transport without a restart.
+  (services as unknown as Record<string, unknown>)["jev.provision.execute"] = async (
+    context: {
+      readonly request_id: Hash;
+      readonly params: JevProvisionExecuteParams;
+    }
+  ) => {
+    const outcome = await executeJevProvision(
+      {
+        connection: db.connection,
+        home: options.home,
+        config: config.value,
+        blobStore: blobStore,
+        reviewServices: reviewServices,
+        now,
+        open_journal: () => {
+          if (sharedJournal !== null) {
+            return {
+              writer: sharedJournal.writer,
+              relative_path: sharedJournal.relative_path,
+              owned: false
+            };
+          }
+          const opened = openOnlineJournal(db.connection, layout.journal_dir);
+          return opened === null ? null : { ...opened, owned: true };
+        },
+        artifact_dir: null,
+        product_version: options.product_version,
+        schema_major: SCHEMA_MAJOR
+      },
+      context.params
+    );
+    if (outcome.ok) {
+      const injection = options.jev_transport_composition;
+      if (injection?.authorize_endpoint !== undefined) {
+        const persisted = await readPersistedJevProfile(options.home);
+        const host = persisted === null ? null : jevEndpointHost(persisted.base_url);
+        if (host !== null) injection.authorize_endpoint(host);
+      }
+    }
     const withTrace = outcome.ok || outcome.error.trace_id !== undefined
       ? outcome
       : { ...outcome, error: { ...outcome.error, trace_id: context.request_id } };
@@ -1763,12 +2014,14 @@ export async function bootstrapKernel(options: KernelBootstrapOptions): Promise<
       // QP is built per admitted binding from the same committed scope and
       // journal. The progress producer above commits the first checkpoint
       // before the factory performs its real evidence-index load.
+      const prepareArtifacts = defaultServices?.runtime.prepare_artifacts ?? null;
       const composeQp = createDefaultQpComposer({
         connection: db.connection,
         blob_store: blobStore,
         source_refs: sourceRefs,
         journal: journal.writer,
         journal_relative_path: journal.relative_path,
+        ...(prepareArtifacts === null ? {} : { prepare_artifacts: prepareArtifacts }),
         now
       });
       // The shared journal and writer connection feed the real EVD writer and
@@ -1802,6 +2055,7 @@ export async function bootstrapKernel(options: KernelBootstrapOptions): Promise<
         ...(jevTransport === undefined ? {} : { jev_transport: jevTransport }),
         // Off by default: semantic Jev dispatch is temporarily unavailable.
         semantic_judge: features.semantic_judge,
+        prompt_reminder: features.prompt_reminder,
         ...(features.delivery_ttl ? { delivery_ttl: { ttl_ms: featureConfig.delivery.ttl_ms } } : {}),
         ...(dispatchMode === "off" ? {} : {
           dispatch: {
@@ -1841,6 +2095,7 @@ export async function bootstrapKernel(options: KernelBootstrapOptions): Promise<
       // The decision/delivery instances are the ones already serving the
       // production IPC handlers, including their ledger journal stage.
       const runtimePorts = defaultServices?.runtime;
+      const verifyPlanQuestion = runtimePorts?.verify_plan_question ?? null;
       const runner = createDefaultOnlineRunner({
         connection: db.connection,
         blob_store: blobStore,
@@ -1860,6 +2115,16 @@ export async function bootstrapKernel(options: KernelBootstrapOptions): Promise<
         downstream: evidence,
         progress,
         ...(progressBoundary === undefined ? {} : { progress_boundary: progressBoundary }),
+        ...(verifyPlanQuestion === null
+          ? {}
+          : {
+              verify_plan_question: async (input, context) => {
+                const verified = await verifyPlanQuestion(input, context);
+                if (!verified.ok) return verified;
+                return ok({ status: "verified" as const });
+              }
+            }),
+        local_reminder: options.services === undefined && features.prompt_reminder,
         ...(runtimePorts?.outcome_intake === null || runtimePorts?.outcome_intake === undefined
           ? {}
           : {
@@ -2340,12 +2605,22 @@ export async function bootstrapKernel(options: KernelBootstrapOptions): Promise<
       evoplug_home: options.home,
       handlers: composition.handlers,
       idempotency,
+      boot_id: writerLock.record.boot_id,
+      started_at: writerLock.record.started_at,
       now_epoch: now
     });
     server = created;
     closeIpc = () => created.close();
   } catch (error) {
     if (error instanceof IpcServerStartError) {
+      if (error.reason.startsWith("socket_path_too_long:")) {
+        // An overlong EVOPLUG_HOME is a field constraint violation, not a live
+        // writer conflict: name it so the user can shorten the home instead of
+        // killing a process that does not exist. E_SCHEMA is the registered
+        // code whose details branch is `field`; E_INVALID is only a category
+        // code and `kernelError` would reject it.
+        return failure(3, fieldError("runtime/kernel.sock", error.reason));
+      }
       const bindConflict = error.reason.startsWith("bind:");
       return failure(bindConflict ? 4 : 3, kernelError("E_CONFLICT", {
         details: { kind: "field", path: "runtime/kernel.sock", rule: error.reason }
@@ -2370,7 +2645,26 @@ export async function bootstrapKernel(options: KernelBootstrapOptions): Promise<
   }
 
   let reviewGeneration: ReviewGenerationBootstrapStatus;
-  if (reviewServices.generation === null) {
+  const configuredBackend = config.value.review_backend.enabled
+    ? config.value.review_backend.backend_id
+    : null;
+  if (
+    configuredBackend !== null &&
+    generationBindingHostMismatch(
+      db.connection,
+      configuredBackend,
+      now(),
+      options.native_review_generation?.binding_key
+    )
+  ) {
+    reviewGeneration = {
+      status: "disabled",
+      reason: "binding_host_mismatch",
+      detail:
+        `The persisted generation binding host does not match backend ${configuredBackend}; ` +
+        "re-attach the host or re-run configure generation before review generation can run."
+    };
+  } else if (reviewServices.generation === null) {
     reviewGeneration = {
       status: "disabled",
       reason: "host_generation_port_unavailable",
@@ -2420,10 +2714,89 @@ export async function bootstrapKernel(options: KernelBootstrapOptions): Promise<
     human_attestation: humanAttestation,
     human_upload: humanUpload,
     feedback_recovery_worker: feedbackRecoveryWorker,
+    source_record: sourceRecord,
     capability_status: [...readHostCapabilityStatus(db.connection)],
     config_autotune: configAutotune,
     online_pipeline: onlineStatus,
     jev_transport: jevStatus,
+    idle_status(): KernelIdleStatus {
+      const count = (sql: string, params?: Record<string, unknown>): number => {
+        try {
+          const row = db.connection.prepare<{ n: number }>(sql).get(params ?? {});
+          return Number(row?.n ?? 0);
+        } catch {
+          // An unreadable axis is treated as busy so an idle exit can never
+          // race work the kernel could not enumerate.
+          return 1;
+        }
+      };
+      const at = now();
+      const activeConnections = runningServer.stats.active_connections;
+      const queuedJobs = count(
+        "SELECT COUNT(*) AS n FROM review_jobs WHERE state IN ('queued','generating')"
+      );
+      const leasesForOutbox = count(
+        `SELECT COUNT(*) AS n FROM outbox
+          WHERE state = 'leased' AND lease_expires_at IS NOT NULL AND lease_expires_at > :now`,
+        { now: at }
+      );
+      // A ready runtime session is work only while the host process it was
+      // registered by is alive. One-shot hook hosts keep a 24 h policy lease so
+      // a review can run after the session ends; counting that lease as work
+      // kept every idle kernel alive for a day after the last hook fired.
+      let liveHostSessions: number;
+      try {
+        const ready = db.connection
+          .prepare<{ pid: number }>(
+            `SELECT pid FROM host_runtime_session
+              WHERE state = 'ready' AND lease_expires_at > :now`
+          )
+          .all({ now: at });
+        liveHostSessions = ready.filter((row) => processAlive(Number(row.pid))).length;
+      } catch {
+        // Unreadable session rows are treated as busy, like every other axis.
+        liveHostSessions = 1;
+      }
+      const leases = liveHostSessions + leasesForOutbox;
+      // An expired lease is reclaimable, not live work: the crash-recovery
+      // sweep turns it back into `pending`. Counting every `leased` row would
+      // keep an idle kernel alive after the worker died mid-lease.
+      const pendingOutbox = count(
+        `SELECT COUNT(*) AS n FROM outbox
+          WHERE state = 'pending'
+             OR (state = 'leased'
+                 AND lease_expires_at IS NOT NULL
+                 AND lease_expires_at > :now)`,
+        { now: at }
+      );
+      // A call whose deadline passed can no longer be claimed by any host; the
+      // sweep turns it into `expired`/`uncertain`. It is not live work.
+      const pendingCalls = count(
+        "SELECT COUNT(*) AS n FROM host_runtime_call WHERE state IN ('pending','issued') AND deadline_at > :now",
+        { now: at }
+      );
+      let pendingRecovery = 0;
+      try {
+        pendingRecovery = feedbackRecoveryWorker?.status().pending ?? 0;
+      } catch {
+        pendingRecovery = 1;
+      }
+      return {
+        idle:
+          activeConnections === 0 &&
+          queuedJobs === 0 &&
+          leases === 0 &&
+          pendingOutbox === 0 &&
+          pendingCalls === 0 &&
+          pendingRecovery === 0,
+        active_connections: activeConnections,
+        queued_jobs: queuedJobs,
+        leases,
+        pending_outbox: pendingOutbox,
+        pending_calls: pendingCalls,
+        pending_recovery: pendingRecovery
+      };
+    },
     shutdown: cleanup
   };
   } catch {
